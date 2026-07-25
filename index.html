@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Ragdoll Sandbox 3D</title>
+<meta name="description" content="A People-Playground-style physics sandbox, in 3D. Three.js + Rapier, 100 items, jointed ragdolls with muscle simulation, spreading fire and conducting electricity." />
+<style>
+  :root{
+    --bg:#0b0b0d; --panel:#121216; --line:#232329; --ink:#e8e6e3;
+    --dim:#9b9aa3; --accent:#ffa726; --accent-dim:#c97b12; --blood:#a3242b;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html{scroll-behavior:smooth}
+  body{
+    background:var(--bg); color:var(--ink); line-height:1.6;
+    font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  .wrap{max-width:1080px;margin:0 auto;padding:0 24px}
+  a{color:var(--accent);text-decoration:none}
+  a:hover{text-decoration:underline}
+
+  /* ── hero ─────────────────────────────────────────── */
+  .hero{
+    position:relative; overflow:hidden; padding:120px 0 90px; text-align:center;
+    border-bottom:1px solid var(--line);
+    background:
+      radial-gradient(1100px 480px at 50% -10%, rgba(255,167,38,.16), transparent 62%),
+      radial-gradient(760px 420px at 82% 8%, rgba(163,36,43,.14), transparent 60%),
+      linear-gradient(#101014,#0b0b0d);
+  }
+  .grid-floor{
+    position:absolute;inset:auto 0 0 0;height:340px;pointer-events:none;opacity:.5;
+    background-image:linear-gradient(var(--line) 1px,transparent 1px),linear-gradient(90deg,var(--line) 1px,transparent 1px);
+    background-size:52px 52px;
+    transform:perspective(340px) rotateX(66deg);
+    transform-origin:bottom center;
+    mask-image:linear-gradient(transparent,#000 55%);
+    -webkit-mask-image:linear-gradient(transparent,#000 55%);
+  }
+  .tag{
+    display:inline-block;font-size:11px;letter-spacing:.22em;text-transform:uppercase;
+    color:var(--accent);border:1px solid var(--accent-dim);border-radius:999px;
+    padding:5px 14px;margin-bottom:26px;background:rgba(255,167,38,.07);
+  }
+  h1{
+    position:relative;font-size:clamp(40px,8vw,86px);line-height:.95;letter-spacing:-.03em;
+    font-weight:800;margin-bottom:20px;
+  }
+  h1 span{color:var(--accent)}
+  .lede{
+    position:relative;max-width:640px;margin:0 auto 38px;font-size:clamp(16px,2.1vw,20px);color:var(--dim);
+  }
+  .cta{position:relative;display:flex;gap:14px;justify-content:center;flex-wrap:wrap}
+  .btn{
+    display:inline-block;padding:15px 40px;border-radius:8px;font-weight:700;font-size:17px;
+    letter-spacing:.02em;border:1px solid transparent;transition:transform .12s ease,box-shadow .12s ease;
+  }
+  .btn-primary{background:var(--accent);color:#1a1207;box-shadow:0 8px 30px rgba(255,167,38,.28)}
+  .btn-primary:hover{transform:translateY(-2px);box-shadow:0 12px 38px rgba(255,167,38,.4);text-decoration:none}
+  .btn-ghost{border-color:var(--line);color:var(--ink);background:var(--panel)}
+  .btn-ghost:hover{border-color:var(--accent-dim);text-decoration:none}
+  .note{position:relative;margin-top:20px;font-size:13px;color:#6f6e77}
+
+  /* ── stats ────────────────────────────────────────── */
+  .stats{
+    display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));
+    gap:1px;background:var(--line);border-bottom:1px solid var(--line);
+  }
+  .stat{background:var(--bg);padding:26px 18px;text-align:center}
+  .stat b{display:block;font-size:30px;color:var(--accent);letter-spacing:-.02em}
+  .stat span{font-size:12px;color:var(--dim);letter-spacing:.1em;text-transform:uppercase}
+
+  /* ── sections ─────────────────────────────────────── */
+  section{padding:82px 0;border-bottom:1px solid var(--line)}
+  h2{font-size:clamp(24px,3.4vw,34px);letter-spacing:-.02em;margin-bottom:12px}
+  .sub{color:var(--dim);margin-bottom:40px;max-width:660px}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:18px}
+  .card{
+    background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:26px;
+    transition:border-color .15s ease,transform .15s ease;
+  }
+  .card:hover{border-color:var(--accent-dim);transform:translateY(-3px)}
+  .card h3{font-size:17px;margin-bottom:9px;display:flex;align-items:center;gap:9px}
+  .card p{color:var(--dim);font-size:14.5px}
+  .ico{font-size:20px;filter:saturate(.9)}
+
+  /* ── controls ─────────────────────────────────────── */
+  .keys{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:10px 34px}
+  .krow{display:flex;justify-content:space-between;gap:16px;align-items:baseline;
+    padding:11px 0;border-bottom:1px solid var(--line)}
+  .krow span{color:var(--dim);font-size:14.5px;text-align:right}
+  kbd{
+    background:#1b1b21;border:1px solid #2e2e36;border-bottom-width:2px;border-radius:5px;
+    padding:3px 9px;font:600 12.5px ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--ink);
+    white-space:nowrap;
+  }
+
+  /* ── architecture ─────────────────────────────────── */
+  .mods{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;margin-top:8px}
+  .mod{background:var(--panel);border:1px solid var(--line);border-left:2px solid var(--accent-dim);
+    border-radius:0 10px 10px 0;padding:16px 18px}
+  .mod code{color:var(--accent);font:600 13px ui-monospace,SFMono-Regular,Consolas,monospace}
+  .mod p{color:var(--dim);font-size:13.5px;margin-top:5px}
+  pre{
+    background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:18px 20px;
+    overflow-x:auto;margin-top:26px;font:13.5px/1.7 ui-monospace,SFMono-Regular,Consolas,monospace;color:#cfcdd4;
+  }
+  pre b{color:var(--accent);font-weight:600}
+
+  footer{padding:44px 0 60px;text-align:center;color:#6f6e77;font-size:13.5px}
+  @media (max-width:640px){ .hero{padding:80px 0 64px} section{padding:58px 0} }
+</style>
+</head>
+<body>
+
+<header class="hero">
+  <div class="grid-floor"></div>
+  <div class="wrap">
+    <div class="tag">Three.js · Rapier3D · No engine</div>
+    <h1>RAGDOLL<br><span>SANDBOX 3D</span></h1>
+    <p class="lede">
+      A People-Playground-style physics sandbox, in three dimensions. Jointed humans that actually
+      stand up, 100 things to do to them, and fire that spreads.
+    </p>
+    <div class="cta">
+      <a class="btn btn-primary" href="./play.html">▶ Play in browser</a>
+      <a class="btn btn-ghost" href="https://github.com/Dizzysky1/ragdoll-sandbox-3d">View source</a>
+    </div>
+    <p class="note">Runs entirely client-side. No install, no assets, no backend.</p>
+  </div>
+</header>
+
+<div class="stats">
+  <div class="stat"><b>100</b><span>Items</span></div>
+  <div class="stat"><b>17</b><span>Body parts</span></div>
+  <div class="stat"><b>14</b><span>Materials</span></div>
+  <div class="stat"><b>13</b><span>Tools</span></div>
+  <div class="stat"><b>0</b><span>Asset files</span></div>
+</div>
+
+<section>
+  <div class="wrap">
+    <h2>What makes it tick</h2>
+    <p class="sub">Everything is simulated. Nothing here is an animation or a canned effect.</p>
+    <div class="cards">
+      <div class="card">
+        <h3><span class="ico">🧍</span> Ragdolls with muscles</h3>
+        <p>17 jointed body parts driven by per-joint PD controllers. A living human stands, staggers,
+           gets knocked flat and hauls itself back up. Kill it and the muscles decay over half a
+           second — the transition to limp is instant and total.</p>
+      </div>
+      <div class="card">
+        <h3><span class="ico">🩸</span> Damage that means something</h3>
+        <p>Health, consciousness, blood level, pain and stun. Head hits count triple, arms count half.
+           Limbs bleed, sever and gib. Lose a limb and you bleed out in about six seconds.</p>
+      </div>
+      <div class="card">
+        <h3><span class="ico">🔥</span> Fire that spreads</h3>
+        <p>Burning objects heat their neighbours, and anything flammable enough catches. A crate can
+           take out a wooden floor, and then the person standing on it.</p>
+      </div>
+      <div class="card">
+        <h3><span class="ico">⚡</span> Electricity that conducts</h3>
+        <p>Current hops between touching conductive bodies, decaying each hop. Flesh and steel carry
+           it; wood and rubber don't. Shocked people spasm and black out.</p>
+      </div>
+      <div class="card">
+        <h3><span class="ico">🧱</span> Materials, not skins</h3>
+        <p>Flesh, bone, wood, steel, glass, ice, rubber, concrete, gold, explosive. Each has its own
+           density, hardness, toughness, brittleness, flammability and conductivity. Glass shatters,
+           steel dents, ice is frictionless.</p>
+      </div>
+      <div class="card">
+        <h3><span class="ico">💡</span> Real lighting</h3>
+        <p>ACES filmic tone mapping, a fitted shadow cascade, a procedural sky baked into an
+           environment map, and bloom for muzzle flashes and flame. Five environments including a
+           storm that flashes lightning.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <h2>The toybox</h2>
+    <p class="sub">100 items across eight categories, all physically simulated.</p>
+    <div class="cards">
+      <div class="card"><h3><span class="ico">🔫</span> 16 guns</h3>
+        <p>Pistol, revolver, SMG, rifle, shotgun, sniper, minigun that spins up to 1800&nbsp;rpm, nailgun,
+           harpoon, rocket and grenade launchers, flamethrower, laser cannon, plasma rifle, freeze ray,
+           gravity gun.</p></div>
+      <div class="card"><h3><span class="ico">🔪</span> 13 melee</h3>
+        <p>Knife, machete, katana, axe, sledgehammer, bat, crowbar, spear, pitchfork, mace, shovel,
+           hammer, and a chainsaw that cuts while it runs.</p></div>
+      <div class="card"><h3><span class="ico">💣</span> 9 explosives</h3>
+        <p>Grenade, C4, TNT barrel, landmine, dynamite, a small nuke, fuel cans, propane tanks,
+           fireworks.</p></div>
+      <div class="card"><h3><span class="ico">⚙️</span> 16 machines</h3>
+        <p>Auto-tracking turrets, saw blades, hydraulic presses, conveyors, launch pads, tesla coils,
+           fans, magnets, spike traps, a guillotine, rocket engines.</p></div>
+      <div class="card"><h3><span class="ico">🌲</span> 10 nature</h3>
+        <p>Boulders, trees, logs, ice slabs, water that puts fires out, lava that starts them,
+           tornadoes and meteor strikes.</p></div>
+      <div class="card"><h3><span class="ico">🚗</span> 7 vehicles</h3>
+        <p>Cars and motorbikes you can drive with the arrow keys, carts, trolleys, hoverboards,
+           helicopter rotors, rollercoaster track.</p></div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <h2>Controls</h2>
+    <p class="sub">Left mouse belongs to the tools; the right and middle buttons drive the camera.</p>
+    <div class="keys">
+      <div>
+        <div class="krow"><kbd>Left mouse</kbd><span>Use the active tool</span></div>
+        <div class="krow"><kbd>Right / Middle drag</kbd><span>Orbit and pan</span></div>
+        <div class="krow"><kbd>V</kbd><span>Toggle orbit / fly camera</span></div>
+        <div class="krow"><kbd>W A S D</kbd> <kbd>Q</kbd> <kbd>E</kbd><span>Fly the camera</span></div>
+        <div class="krow"><kbd>1</kbd> – <kbd>0</kbd><span>Switch tool</span></div>
+        <div class="krow"><kbd>R</kbd><span>Hold while grabbing to rotate</span></div>
+      </div>
+      <div>
+        <div class="krow"><kbd>Ctrl</kbd> / <kbd>Enter</kbd><span>Fire the held weapon</span></div>
+        <div class="krow"><kbd>Shift</kbd> + <kbd>Ctrl</kbd><span>Alternate fire</span></div>
+        <div class="krow"><kbd>Space</kbd><span>Pause</span></div>
+        <div class="krow"><kbd>T</kbd><span>Slow motion</span></div>
+        <div class="krow"><kbd>N</kbd><span>Next environment</span></div>
+        <div class="krow"><kbd>H</kbd><span>Full keybind list</span></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <h2>How it's built</h2>
+    <p class="sub">
+      Feature modules never import each other. They import a hub of service references that the
+      integrator fills in at boot — which is what let every subsystem be written independently
+      against one frozen contract.
+    </p>
+    <div class="mods">
+      <div class="mod"><code>physics.js</code><p>Rapier world, the Entity type, joints, raycasts, impact events, fixed-step integration.</p></div>
+      <div class="mod"><code>ragdoll.js · gore.js</code><p>Humans, muscle control, vitals, bleeding, severing, gibbing.</p></div>
+      <div class="mod"><code>items/</code><p>The 100-item catalogue and all weapon, machine and vehicle behaviour.</p></div>
+      <div class="mod"><code>render.js · camera.js</code><p>Lighting, sky, shadows, post-processing, orbit and fly cameras.</p></div>
+      <div class="mod"><code>effects.js · audio.js · systems.js</code><p>Pooled particles and decals, synthesized sound, fire, electricity, explosions.</p></div>
+      <div class="mod"><code>ui.js · tools.js</code><p>Palette, toolbar, property panel and all thirteen mouse tools.</p></div>
+    </div>
+<pre><b>git clone</b> https://github.com/Dizzysky1/ragdoll-sandbox-3d
+<b>npm install</b>
+<b>npm run dev</b>      # http://localhost:3014</pre>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    Built with Three.js and Rapier3D · every sound and particle is generated at runtime ·
+    <a href="https://github.com/Dizzysky1/ragdoll-sandbox-3d">source on GitHub</a>
+  </div>
+</footer>
+
+</body>
+</html>
