@@ -30,6 +30,9 @@ export const BALLISTICS = {
   minEnergy: 4,           // joules below which a round is spent
 };
 
+// metres of travel a body stays un-hittable after a round has punched through it
+const REHIT_CLEAR = 1.5;
+
 const _tmp = new THREE.Vector3();
 const _tmp2 = new THREE.Vector3();
 const _tmp3 = new THREE.Vector3();
@@ -172,7 +175,13 @@ function makeSlugMesh() {
 export const BULLETS = [];
 const _recPool = [];
 let _seq = 1;
-let _mainDriven = false;    // set once main.js calls updateBallistics()
+// Heartbeat from the central driver. main.js calls updateBallistics() every frame, but it does
+// so inside safe() and after the per-entity onUpdate pass, so a one-way "main is driving" latch
+// would freeze every round in mid-air the moment that call threw or got reordered. Instead each
+// bullet self-drives from its own onUpdate whenever this heartbeat has gone stale, which means
+// rounds keep flying whether or not the integrator ever wires updateBallistics() up.
+let _centralTick = 0;
+const CENTRAL_TIMEOUT = 250;   // ms without a central call before bullets drive themselves
 
 function takeRecord() {
   const b = _recPool.pop();
@@ -188,6 +197,7 @@ function takeRecord() {
     kind: 'bullet', shooter: null, source: null,
     tracer: false, pin: false, pull: 0, joint: null,
     stretch: 1, hits: 0, ricochets: 0, lastImpactEnergy: null,
+    dist: 0, penList: [],
     alignY: true, onStop: null,
   };
 }
@@ -239,6 +249,8 @@ export function fireBullet(opts) {
   b.age = 0; b.spentAge = 0; b.hits = 0;
   b.ricochets = 0;                 // records are pooled — every counter must be reset here
   b.lastImpactEnergy = null;
+  b.dist = 0;
+  b.penList.length = 0;
   b.state = 'live';
   b.tracer = opts.tracer != null ? (Math.random() < opts.tracer) : false;
   b.pin = !!opts.pin;
@@ -299,7 +311,10 @@ export function fireBullet(opts) {
 
   // Self-driving: if main.js never calls updateBallistics(), this keeps the round alive because
   // main.js already dispatches entity.onUpdate() every frame.
-  ent.onUpdate = (dt) => { if (!_mainDriven) stepBullet(b, dt); };
+  ent.onUpdate = (dt) => {
+    if (performance.now() - _centralTick < CENTRAL_TIMEOUT) return;   // updateBallistics has it
+    stepBullet(b, dt);
+  };
 
   BULLETS.push(b);
   return ent;
@@ -372,7 +387,7 @@ function orient(b) {
 // ── stepping ─────────────────────────────────────────────────────────────────
 /** Call once per frame from main.js: `updateBallistics(dt)`. Optional — bullets self-drive. */
 export function updateBallistics(dt) {
-  _mainDriven = true;
+  _centralTick = performance.now();
   if (!(dt > 0)) return;
   if (dt > 0.1) dt = 0.1;
   for (let i = BULLETS.length - 1; i >= 0; i--) stepBullet(BULLETS[i], dt);
@@ -435,6 +450,8 @@ function stepBullet(b, dt) {
         const frac = hit.distance / segLen;
         b.vel.addScaledVector(_acc, h * frac);
         b.pos.copy(_hitPoint);
+        b.dist += hit.distance;
+        expirePenetrations(b);
         resolveHit(b, hEnt, _hitPoint, _hitNormal, _segDir);
         if (b.state !== 'live') break;
         continue;
@@ -443,6 +460,8 @@ function stepBullet(b, dt) {
 
     b.pos.add(_delta);
     b.vel.addScaledVector(_acc, h);
+    b.dist += segLen;
+    expirePenetrations(b);
   }
 
   if (b.state !== 'live') return;
@@ -459,6 +478,17 @@ function stepBullet(b, dt) {
 
   if (b.tracer && Game.fx && Game.fx.tracer) {
     try { Game.fx.tracer(b.prev, b.pos); } catch (e) { /* fx optional */ }
+  }
+}
+
+/** Let a body become hittable again once the round has carried well clear of it. */
+function expirePenetrations(b) {
+  const list = b.penList;
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (b.dist < list[i].until) continue;
+    const j = b.ignore.indexOf(list[i].ent);
+    if (j >= 0) b.ignore.splice(j, 1);
+    list.splice(i, 1);
   }
 }
 
@@ -570,19 +600,18 @@ function resolveHit(b, ent, point, normal, dir) {
   _tmp3.normalize();
   b.vel.copy(_tmp3).multiplyScalar(speedOut);
 
-  // step out past the far face so the next sweep doesn't immediately re-enter the same body
+  // step out past the far face
   const step = thickness + Math.max(0.01, b.caliber * 2);
   _exit.copy(point).addScaledVector(_tmp3, step);
   b.pos.copy(_exit);
-  // `thickness` is a chord estimate; on a capsule struck off-centre it can fall short and leave
-  // the round still inside. A solid ray from inside reports toi 0, so nudge until we are clear.
+  // One pass through a body is ONE wound, not one per sub-collider. `thickness` is only a chord
+  // estimate, and a limb built from several colliders (or a capsule struck off-centre) would
+  // otherwise be re-entered and re-resolved several times over — which shows up downstream as
+  // one bullet resolving half a dozen separate organ hits. Suppress this body for the next
+  // stretch of travel instead of trying to prove geometrically that we are clear of it.
   if (ent && !ent.removed) {
-    for (let g = 0; g < 4; g++) {
-      const inside = sweep(b.pos.x, b.pos.y, b.pos.z, _tmp3.x, _tmp3.y, _tmp3.z, 2, null, ent);
-      if (!inside || inside.distance > 1e-4) break;
-      b.pos.addScaledVector(_tmp3, Math.max(0.05, b.caliber * 6));
-      _exit.copy(b.pos);
-    }
+    b.penList.push({ ent, until: b.dist + REHIT_CLEAR });
+    b.ignore.push(ent);
   }
 
   // exit wound
@@ -775,7 +804,10 @@ export function ballisticsStats() {
   }
   let pooled = 0;
   for (const p of _meshPools.values()) pooled += p.length;
-  return { total: BULLETS.length, live, spent, stuck, pooledMeshes: pooled, records: _recPool.length, mainDriven: _mainDriven };
+  return {
+    total: BULLETS.length, live, spent, stuck, pooledMeshes: pooled, records: _recPool.length,
+    centrallyDriven: (performance.now() - _centralTick) < CENTRAL_TIMEOUT,
+  };
 }
 
 export default { fireBullet, updateBallistics, BULLETS, BALLISTICS, sweepEntity, clearBullets, ballisticsStats };

@@ -794,7 +794,7 @@ export const GUNS = {
       shoot(e, w) {
         const dir = fireDir(e, 0);
         shootBullet(e, {
-          dir, spread: 0.008, speed: 360, mass: 0.008, caliber: 0.009,
+          dir, spread: 0.004, speed: 360, mass: 0.008, caliber: 0.009,
           dmg: 34, knock: 1.6, tracer: 0.12,
         });
         recoil(e, dir, 1.2); flash(e, dir); Game.audio?.play?.('shot');
@@ -813,7 +813,7 @@ export const GUNS = {
       shoot(e, w) {
         const dir = fireDir(e, 0);
         shootBullet(e, {
-          dir, spread: 0.010, speed: 430, mass: 0.0155, caliber: 0.0113,
+          dir, spread: 0.005, speed: 430, mass: 0.0155, caliber: 0.0113,
           dmg: 70, knock: 3.2, tracer: 0.2,
         });
         recoil(e, dir, 2.8); flash(e, dir); Game.audio?.play?.('shot');
@@ -829,7 +829,7 @@ export const GUNS = {
       shoot(e, w) {
         const dir = fireDir(e, 0);
         shootBullet(e, {
-          dir, spread: 0.028, speed: 400, mass: 0.008, caliber: 0.009,
+          dir, spread: 0.014, speed: 400, mass: 0.008, caliber: 0.009,
           dmg: 22, knock: 1.0, tracer: 0.2,
         });
         recoil(e, dir, 0.7); flash(e, dir); Game.audio?.play?.('shot');
@@ -845,7 +845,7 @@ export const GUNS = {
       shoot(e, w) {
         const dir = fireDir(e, 0);
         shootBullet(e, {
-          dir, spread: 0.014, speed: 780, mass: 0.008, caliber: 0.0079,
+          dir, spread: 0.004, speed: 780, mass: 0.008, caliber: 0.0079,
           dmg: 42, knock: 1.8, tracer: 0.3,
         });
         recoil(e, dir, 1.1); flash(e, dir); Game.audio?.play?.('rifle');
@@ -907,7 +907,7 @@ export const GUNS = {
       shoot(e, w) {
         const dir = fireDir(e, 0);
         shootBullet(e, {
-          dir, spread: 0.032, speed: 850, mass: 0.010, caliber: 0.0079,
+          dir, spread: 0.022, speed: 850, mass: 0.010, caliber: 0.0079,
           dmg: 26, knock: 1.2, tracer: 0.25,
         });
         recoil(e, dir, 0.5); flash(e, dir); Game.audio?.play?.('shot');
@@ -925,7 +925,7 @@ export const GUNS = {
         // A nail that punches into something and stops inside it stays there: ballistics.js
         // welds it to whatever it stopped in with a fixed joint.
         shootBullet(e, {
-          dir, spread: 0.012, kind: 'nail',
+          dir, spread: 0.007, kind: 'nail',
           speed: 95, mass: 0.02, caliber: 0.004,
           dmg: 34, knock: 1.2, pin: true,
           meshKey: 'nail', meshFactory: nailMesh, colliderRadius: 0.016, offset: 0.2,
