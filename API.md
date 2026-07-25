@@ -183,6 +183,42 @@ export const Systems = {
 
 ---
 
+## Ballistics + anatomy contract (v2)
+
+Bullets are **real projectile entities**, not raycasts. `src/ballistics.js` owns them.
+
+```js
+import { fireBullet, BULLETS } from './ballistics.js';
+fireBullet({
+  origin, dir,            // muzzle world position + normalized direction
+  speed: 780,             // m/s
+  mass: 0.008,            // kg
+  caliber: 0.0079,        // metres
+  damage: 40,             // baseline at full energy
+  shooter: weaponEntity,  // never hit the gun that fired it
+  kind: 'bullet' | 'pellet' | 'nail' | 'harpoon' | 'rocket' | 'plasma',
+});
+```
+
+A bullet that hits something calls:
+```js
+hit.entity.damage(amount, {
+  type: 'bullet', point, normal,
+  dir,            // normalized travel direction at impact
+  energy,         // joules remaining — drives wound severity
+  caliber,        // metres
+  penetrated,     // true if it punched through and kept going
+  source,         // the weapon entity
+});
+```
+
+`ragdoll.js` reads `info.point` + `info.dir` + `info.energy` to resolve **which organ or bone**
+was struck. Organ hits are the lethality model: brain and heart are near-instant, lungs suffocate,
+a severed spine paralyses, a nicked artery bleeds out fast, and a bullet that only finds meat is
+survivable. Anatomy lives in `src/anatomy.js`.
+
+`Game.anatomy` is published by main.js for cross-module use. Null-guard it.
+
 ## Feel targets
 - 60 fps with ~10 ragdolls + 150 props on a mid GPU.
 - Lighting: soft shadows, physically-plausible tone mapping, ambient occlusion look, coloured environments.

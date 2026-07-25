@@ -3,10 +3,11 @@
 // tagged 'weapon' with `userData.weapon = {fire, reload, ammo, ...}`.
 import * as THREE from 'three';
 import { Game } from '../game.js';
-import { raycast, entitiesInSphere, onImpact, fixedJoint } from '../physics.js';
+import { raycast, entitiesInSphere, onImpact } from '../physics.js';
+import { fireBullet, sweepEntity } from '../ballistics.js';
 import {
-  M, mkBox, mkCyl, mkTaper, mkSph, mkCone, mkTorus, mkIco, grp, qEuler, quatEuler,
-  FWD, UP, RIGHT, dirOf, pointOf, toLocal, applyKnock, applyAccel, clamp, rnd,
+  M, mkBox, mkCyl, mkTaper, mkSph, mkCone, mkTorus, mkIco, grp, qEuler,
+  FWD, UP, RIGHT, dirOf, pointOf, applyKnock, applyAccel, clamp, rnd,
 } from './props.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -134,8 +135,80 @@ function gunFactory(cfg = {}) {
 
 function muzzlePoint(e) { return pointOf(e, e.userData.weapon.muzzle); }
 
+// ── aiming ───────────────────────────────────────────────────────────────────
+// Every weapon in this game carries its muzzle on local **-Z**. That trips people up because
+// `THREE.Object3D.lookAt()` points an object's **+Z** at the target (only Camera and Light look
+// down -Z), so `obj.lookAt(target)` aims a gun exactly 180 degrees backwards. Rather than expect
+// callers to remember the convention, weapons expose `w.forward()` / `w.aimAt()` and everything
+// in here — firing included — derives its direction from that single definition.
+
+const _fwdLocal = new THREE.Vector3();
+const _aimTarget = new THREE.Vector3();
+const _aimDir = new THREE.Vector3();
+
+/** Local muzzle axis, taken from the dominant axis of the muzzle offset. */
+function forwardLocal(w, out) {
+  const o = out || new THREE.Vector3();
+  const m = w && w.muzzle;
+  if (!m) return o.set(0, 0, -1);
+  const mx = m.x || 0, my = m.y || 0, mz = m.z || 0;
+  const ax = Math.abs(mx), ay = Math.abs(my), az = Math.abs(mz);
+  if (ax < 1e-6 && ay < 1e-6 && az < 1e-6) return o.set(0, 0, -1);
+  if (az >= ax && az >= ay) return o.set(0, 0, Math.sign(mz) || -1);
+  if (ax >= ay) return o.set(Math.sign(mx) || 1, 0, 0);
+  return o.set(0, Math.sign(my) || 1, 0);
+}
+
+/** Accepts a Vector3, a plain {x,y,z}, or any Entity / limb. */
+function targetPoint(t, out) {
+  if (!t) return null;
+  if (t.isVector3) return out.copy(t);
+  if (t.rb && typeof t.rb.translation === 'function') {
+    const p = t.rb.translation();
+    return out.set(p.x, p.y, p.z);
+  }
+  if (typeof t.x === 'number') return out.set(t.x, t.y || 0, t.z || 0);
+  return null;
+}
+
+/** Give a weapon the aiming API that tools.js, turrets and tests should all go through. */
+function attachAim(e, w) {
+  /** World-space direction the muzzle is pointing — the exact vector a shot travels along. */
+  w.forward = () => dirOf(e, forwardLocal(w, _fwdLocal));
+  /** World-space position of the muzzle. */
+  w.muzzlePoint = () => pointOf(e, w.muzzle);
+  /**
+   * Body rotation that puts the muzzle axis on `target`. Applied twice inside aimAt() because
+   * rotating the body also swings the muzzle, so one pass is slightly off at close range.
+   */
+  w.aimQuaternion = (target) => {
+    const p = targetPoint(target, _aimTarget);
+    if (!p || e.removed) return null;
+    _aimDir.copy(p).sub(w.muzzlePoint());
+    if (_aimDir.lengthSq() < 1e-8) return null;
+    _aimDir.normalize();
+    const cur = e.rb.rotation();
+    return new THREE.Quaternion()
+      .setFromUnitVectors(w.forward(), _aimDir)
+      .multiply(new THREE.Quaternion(cur.x, cur.y, cur.z, cur.w));
+  };
+  /** Point the muzzle at `target` and return the quaternion used (null if it could not). */
+  w.aimAt = (target) => {
+    let q = null;
+    for (let i = 0; i < 2; i++) {
+      const next = w.aimQuaternion(target);
+      if (!next) return q;
+      q = next;
+      e.rb.setRotation({ x: q.x, y: q.y, z: q.z, w: q.w }, true);
+      e.sync();          // keep object3d in step so tools.js's muzzleWorld() is never stale
+    }
+    return q;
+  };
+}
+
 function fireDir(e, spread) {
-  const d = dirOf(e, FWD);
+  const w = e.userData && e.userData.weapon;
+  const d = w && w.forward ? w.forward() : dirOf(e, FWD);
   if (spread > 0) {
     d.x += (Math.random() * 2 - 1) * spread;
     d.y += (Math.random() * 2 - 1) * spread;
@@ -169,6 +242,27 @@ function hitscan(e, o) {
   return hit;
 }
 
+/**
+ * Fire one kinetic round out of the muzzle. Everything after this point is `ballistics.js`:
+ * the round is a real entity that flies, drops, drags, deforms, penetrates and ricochets.
+ */
+function shootBullet(e, o) {
+  return fireBullet({
+    origin: muzzlePoint(e),
+    dir: o.dir || dirOf(e, FWD),
+    spread: o.spread || 0,
+    speed: o.speed, mass: o.mass, caliber: o.caliber,
+    damage: o.dmg, knock: o.knock, drag: o.drag,
+    kind: o.kind || 'bullet',
+    tracer: o.tracer,
+    pin: o.pin, pull: o.pull,
+    meshKey: o.meshKey, meshFactory: o.meshFactory,
+    stretch: o.stretch, colliderRadius: o.colliderRadius,
+    offset: o.offset, gravityScale: o.gravityScale,
+    shooter: e, source: e,
+  });
+}
+
 function recoil(e, dir, speed) {
   e.applyImpulse(dir.clone().multiplyScalar(-speed * (e.mass || 1)), muzzlePoint(e));
   e.applyTorqueImpulse(dirOf(e, RIGHT).multiplyScalar(-speed * 0.02 * (e.mass || 1)));
@@ -193,16 +287,63 @@ function makeGun(def) {
       ammo: def.ammo, maxAmmo: def.ammo,
       auto: !!def.auto, rpm: def.rpm ?? 300,
       cd: 0, reloading: 0, reloadTime: def.reloadTime ?? 1.6,
-      trigger: false, spin: 0,
+      trigger: false, spin: 0, intent: 0, shotsFired: 0,
       muzzle: new THREE.Vector3(G.muzzle[0], G.muzzle[1], G.muzzle[2]),
       sound: def.sound || 'shot',
+      _wallTick: performance.now(),
+
+      /** Seconds between rounds right now (the minigun's varies with spin-up). */
+      interval() { return 60 / Math.max(1, def.rpmFn ? def.rpmFn(w) : w.rpm); },
+
+      /**
+       * Advance the fire-control clock. `cd` is a *shot debt*, not a simple gate: for automatic
+       * weapons it is allowed to run negative so a slow frame still pays out every round that
+       * came due during it. Without that an 1800 rpm minigun could never beat the frame rate.
+       */
+      tick(dt) {
+        if (!(dt > 0)) return;
+        if (dt > 1) dt = 1;
+        w.cd -= dt;
+        const floor = -w.interval() * 2;          // never bank more than two rounds
+        if (w.cd < floor) w.cd = floor;
+        if (!w.auto && w.cd < 0) w.cd = 0;        // a semi-auto never banks anything
+        if (w.intent > 0) w.intent -= dt;
+        if (w.reloading > 0) {
+          w.reloading -= dt;
+          if (w.reloading <= 0) { w.reloading = 0; w.ammo = w.maxAmmo; Game.audio?.play?.('click'); }
+        }
+      },
+
+      /**
+       * The bug this fixes: the cooldown used to be decremented *only* from `entity.onUpdate`,
+       * so whenever the frame loop was throttled, paused or simply not delivering updates the
+       * gate never reopened and every trigger pull after the first was silently swallowed.
+       * If no frame has been delivered for a while, credit the real time that has passed.
+       */
+      catchUp() {
+        const now = performance.now();
+        const gap = (now - w._wallTick) / 1000;
+        if (gap > 0.25) {
+          w._wallTick = now;
+          w.tick(gap);
+          if (def.tick) { try { def.tick(e, w, gap); } catch (err) { /* keep the trigger alive */ } }
+        }
+        return gap;
+      },
+
       fire() {
-        if (e.removed || w.reloading > 0 || w.cd > 0) return false;
+        if (e.removed) return false;
+        w.intent = 0.35;                          // spin-up weapons need to see trigger intent
+        w.catchUp();
+        if (w.reloading > 0) return false;
+        if (w.cd > 0) return false;
         if (w.ammo <= 0) { Game.audio?.play?.('click'); w.reload(); return false; }
         if (def.canFire && !def.canFire(e, w)) return false;
+        const iv = w.interval();
         w.ammo--;
-        w.cd = 60 / (def.rpmFn ? def.rpmFn(w) : w.rpm);
-        def.shoot(e, w);
+        w.cd = w.auto ? w.cd + iv : iv;
+        w.shotsFired++;
+        try { def.shoot(e, w); } catch (err) { console.warn('shoot', def.name, err); }
         if (w.ammo <= 0 && def.autoReload !== false) w.reload();
         return true;
       },
@@ -214,14 +355,16 @@ function makeGun(def) {
       setTrigger(v) { w.trigger = !!v; if (v && !w.auto) w.fire(); },
     };
     e.userData.weapon = w;
+    attachAim(e, w);
     e.onUpdate = (dt) => {
-      if (w.cd > 0) w.cd -= dt;
-      if (w.reloading > 0) {
-        w.reloading -= dt;
-        if (w.reloading <= 0) { w.ammo = w.maxAmmo; Game.audio?.play?.('click'); }
-      }
+      w._wallTick = performance.now();
+      w.tick(dt);
       if (def.tick) def.tick(e, w, dt);
-      if (w.trigger && w.auto) w.fire();
+      if (w.trigger && w.auto) {
+        // pay out every round that came due this frame, not just one
+        let guard = 0;
+        while (w.cd <= 0 && guard < 16 && w.fire()) guard++;
+      }
     };
     if (def.setup) def.setup(e, w);
     return e;
@@ -247,19 +390,27 @@ function spawnProjectile(owner, o) {
   if (o.gravityScale != null) { try { p.rb.setGravityScale(o.gravityScale, true); } catch (err) { /* older rapier */ } }
   p.userData.shooter = owner;
   let life = 0;
+  const prev = p.position.clone();
+  const strike = (other, point) => {
+    if (!other || other === owner || other.removed || p.removed) return;
+    if (p.userData._done) return;
+    p.userData._done = true;
+    if (point) { try { p.rb.setTranslation({ x: point.x, y: point.y, z: point.z }, true); } catch (err) { /* */ } }
+    o.hit(p, other);
+  };
   p.onUpdate = (dt) => {
     life += dt;
     if (o.trail) o.trail(p, dt, life);
+    // Sweep from where it was to where it is: a 34 m/s rocket covers half a metre per tick and a
+    // slow frame is far worse, so contact events alone let it tunnel straight through walls.
+    if (o.hit && !p.userData._done && !p.removed) {
+      const h = sweepEntity(p, prev, owner);
+      if (h && h.entity) { strike(h.entity, h.point); }
+    }
+    if (!p.removed) prev.copy(p.position);
     if (life > (o.life ?? 8) && !p.removed) { if (o.expire) o.expire(p); else p.remove(); }
   };
-  if (o.hit) {
-    p.onTouch = (other) => {
-      if (!other || other === owner || other.removed || p.removed) return;
-      if (p.userData._done) return;
-      p.userData._done = true;
-      o.hit(p, other);
-    };
-  }
+  if (o.hit) p.onTouch = (other) => strike(other, null);
   return p;
 }
 
@@ -350,6 +501,7 @@ function makeMelee(def) {
       setTrigger(v) { w.trigger = !!v; if (v) w.fire(); },
     };
     e.userData.weapon = w;
+    attachAim(e, w);
     e.onUpdate = (dt) => {
       if (w.cd > 0) w.cd -= dt;
       if (def.tick) def.tick(e, w, dt);
@@ -640,8 +792,11 @@ export const GUNS = {
       name: 'Pistol', ammo: 15, rpm: 340, reloadTime: 1.3,
       gun: gunFactory({ L: 0.2, H: 0.095, W: 0.05, barrelLen: 0.1, barrelR: 0.018, gripLen: 0.15, mag: 0.02, color: 0x2e3238 }),
       shoot(e, w) {
-        const dir = fireDir(e, 0.008);
-        hitscan(e, { dir, dmg: 26, knock: 1.6, range: 180 });
+        const dir = fireDir(e, 0);
+        shootBullet(e, {
+          dir, spread: 0.004, speed: 360, mass: 0.008, caliber: 0.009,
+          dmg: 34, knock: 1.6, tracer: 0.12,
+        });
         recoil(e, dir, 1.2); flash(e, dir); Game.audio?.play?.('shot');
       },
     }),
@@ -656,8 +811,11 @@ export const GUNS = {
         extra(g) { g.add(mkCyl(0.045, 0.08, M(0x6b727a, { roughness: 0.3, metalness: 0.95 }), [0, 0.005, 0.0], [Math.PI / 2, 0, 0], 12)); },
       }),
       shoot(e, w) {
-        const dir = fireDir(e, 0.01);
-        hitscan(e, { dir, dmg: 62, knock: 3.2, range: 160 });
+        const dir = fireDir(e, 0);
+        shootBullet(e, {
+          dir, spread: 0.005, speed: 430, mass: 0.0155, caliber: 0.0113,
+          dmg: 70, knock: 3.2, tracer: 0.2,
+        });
         recoil(e, dir, 2.8); flash(e, dir); Game.audio?.play?.('shot');
       },
     }),
@@ -669,8 +827,11 @@ export const GUNS = {
       name: 'SMG', ammo: 32, rpm: 950, auto: true, reloadTime: 1.6,
       gun: gunFactory({ L: 0.3, H: 0.1, W: 0.055, barrelLen: 0.13, gripLen: 0.16, mag: 0.2, stock: true, color: 0x24272c }),
       shoot(e, w) {
-        const dir = fireDir(e, 0.028);
-        hitscan(e, { dir, dmg: 17, knock: 1.0, range: 120 });
+        const dir = fireDir(e, 0);
+        shootBullet(e, {
+          dir, spread: 0.014, speed: 400, mass: 0.008, caliber: 0.009,
+          dmg: 22, knock: 1.0, tracer: 0.2,
+        });
         recoil(e, dir, 0.7); flash(e, dir); Game.audio?.play?.('shot');
       },
     }),
@@ -682,8 +843,11 @@ export const GUNS = {
       name: 'Assault Rifle', ammo: 30, rpm: 660, auto: true, reloadTime: 2.0,
       gun: gunFactory({ L: 0.42, H: 0.1, W: 0.06, barrelLen: 0.3, gripLen: 0.16, mag: 0.22, magTilt: 0.25, stock: true, foregrip: true, scope: true, color: 0x2b2f35 }),
       shoot(e, w) {
-        const dir = fireDir(e, 0.014);
-        hitscan(e, { dir, dmg: 30, knock: 1.8, range: 260 });
+        const dir = fireDir(e, 0);
+        shootBullet(e, {
+          dir, spread: 0.004, speed: 780, mass: 0.008, caliber: 0.0079,
+          dmg: 42, knock: 1.8, tracer: 0.3,
+        });
         recoil(e, dir, 1.1); flash(e, dir); Game.audio?.play?.('rifle');
       },
     }),
@@ -696,7 +860,14 @@ export const GUNS = {
       gun: gunFactory({ L: 0.4, H: 0.1, W: 0.07, barrelLen: 0.42, barrelR: 0.028, barrels: 2, barrelSpread: 0.032, gripLen: 0.15, stock: true, wood: true, color: 0x33261a }),
       shoot(e, w) {
         const dir = fireDir(e, 0);
-        for (let i = 0; i < 9; i++) hitscan(e, { dmg: 15, knock: 1.1, range: 70, spread: 0.075 });
+        // ten real pellets in a cone — each one flies, drops and penetrates on its own
+        for (let i = 0; i < 10; i++) {
+          shootBullet(e, {
+            dir, spread: 0.075, kind: 'pellet',
+            speed: 400 + rnd(-25, 25), mass: 0.0035, caliber: 0.0084,
+            dmg: 15, knock: 1.1, tracer: 0.08,
+          });
+        }
         recoil(e, dir, 4.5); flash(e, dir); Game.audio?.play?.('shotgun');
       },
     }),
@@ -708,8 +879,11 @@ export const GUNS = {
       name: 'Sniper Rifle', ammo: 5, rpm: 45, reloadTime: 3.0,
       gun: gunFactory({ L: 0.5, H: 0.1, W: 0.06, barrelLen: 0.62, barrelR: 0.024, gripLen: 0.16, mag: 0.12, stock: true, scope: true, foregrip: true, color: 0x1f2429 }),
       shoot(e, w) {
-        const dir = fireDir(e, 0.002);
-        hitscan(e, { dir, dmg: 190, knock: 7, range: 600 });
+        const dir = fireDir(e, 0);
+        shootBullet(e, {
+          dir, spread: 0.002, speed: 900, mass: 0.0117, caliber: 0.0127,
+          dmg: 190, knock: 7, drag: 0.26, tracer: 1,
+        });
         recoil(e, dir, 6); flash(e, dir); Game.audio?.play?.('rifle');
       },
     }),
@@ -723,15 +897,19 @@ export const GUNS = {
       rpmFn: (w) => 240 + 1560 * w.spin,
       canFire: (e, w) => w.spin > 0.55,
       tick(e, w, dt) {
-        const want = w.trigger ? 1 : 0;
+        // `intent` covers a bare fire() call: the barrels have to spool up either way
+        const want = (w.trigger || w.intent > 0) ? 1 : 0;
         w.spin = clamp(w.spin + (want ? dt / 1.1 : -dt / 1.4), 0, 1);
         const b = e.object3d && e.object3d.getObjectByName('barrels');
         if (b) b.rotation.z += w.spin * dt * 26;
         if (w.spin > 0.02 && w.spin < 0.56 && w.trigger) Game.audio?.play?.('engine');
       },
       shoot(e, w) {
-        const dir = fireDir(e, 0.032);
-        hitscan(e, { dir, dmg: 22, knock: 1.2, range: 200 });
+        const dir = fireDir(e, 0);
+        shootBullet(e, {
+          dir, spread: 0.022, speed: 850, mass: 0.010, caliber: 0.0079,
+          dmg: 26, knock: 1.2, tracer: 0.25,
+        });
         recoil(e, dir, 0.5); flash(e, dir); Game.audio?.play?.('shot');
       },
     }),
@@ -743,22 +921,15 @@ export const GUNS = {
       name: 'Nailgun', ammo: 40, rpm: 260, auto: true, reloadTime: 1.8,
       gun: gunFactory({ L: 0.24, H: 0.11, W: 0.07, barrelLen: 0.1, barrelR: 0.016, gripLen: 0.16, mag: 0.16, color: 0xc03a2f, accent: 0x2b2f34 }),
       shoot(e, w) {
-        const dir = fireDir(e, 0.012);
-        const nail = spawnProjectile(e, {
-          dir, speed: 55, shape: { type: 'cylinder', radius: 0.014, halfHeight: 0.09 },
-          material: 'metal', name: 'Nail', mesh: nailMesh(), gravityScale: 0.35, life: 12, density: 8,
+        const dir = fireDir(e, 0);
+        // A nail that punches into something and stops inside it stays there: ballistics.js
+        // welds it to whatever it stopped in with a fixed joint.
+        shootBullet(e, {
+          dir, spread: 0.007, kind: 'nail',
+          speed: 95, mass: 0.02, caliber: 0.004,
+          dmg: 34, knock: 1.2, pin: true,
+          meshKey: 'nail', meshFactory: nailMesh, colliderRadius: 0.016, offset: 0.2,
         });
-        nail.userData.melee = { sharpness: 1, damageMult: 0.55, _t: 0 };
-        nail.onTouch = (other) => {
-          if (!other || other === e || nail.removed) return;
-          meleeHit(nail, other, 0);
-          if (!other.isStatic && !nail.userData._pinned) {
-            nail.userData._pinned = true;
-            const tip = pointOf(nail, new THREE.Vector3(0, 0.08, 0));
-            const lb = toLocal(other, tip);
-            try { fixedJoint(nail, other, [0, 0.08, 0], [lb.x, lb.y, lb.z]); } catch (err) { /* ignore */ }
-          }
-        };
         recoil(e, dir, 0.6); flash(e, dir); Game.audio?.play?.('shot');
       },
     }),
@@ -770,25 +941,14 @@ export const GUNS = {
       name: 'Harpoon Gun', ammo: 3, rpm: 50, reloadTime: 2.6,
       gun: gunFactory({ L: 0.32, H: 0.12, W: 0.08, barrelLen: 0.34, barrelR: 0.034, gripLen: 0.16, stock: true, color: 0x1e5f6b, accent: 0x2b2f34 }),
       shoot(e, w) {
-        const dir = fireDir(e, 0.004);
-        const h = spawnProjectile(e, {
-          dir, speed: 42, shape: { type: 'capsule', radius: 0.04, halfHeight: 0.3 },
-          material: 'metal', name: 'Harpoon', mesh: harpoonMesh(), gravityScale: 0.25, life: 10, density: 5,
+        const dir = fireDir(e, 0);
+        // heavy and slow: it arcs, it hits hard, it pins, and it drags the target back
+        shootBullet(e, {
+          dir, spread: 0.004, kind: 'harpoon',
+          speed: 62, mass: 1.1, caliber: 0.045,
+          dmg: 130, knock: 6, pin: true, pull: 1, drag: 0.5,
+          meshKey: 'harpoon', meshFactory: harpoonMesh, colliderRadius: 0.05, offset: 0.55,
         });
-        h.userData.melee = { sharpness: 1, damageMult: 1.8, _t: 0 };
-        h.onTouch = (other) => {
-          if (!other || other === e || h.removed || h.userData._stuck) return;
-          meleeHit(h, other, 0);
-          h.userData._stuck = true;
-          if (!other.isStatic) {
-            const pull = e.position.clone().sub(other.position);
-            const d = pull.length() || 1;
-            applyKnock(other, pull.divideScalar(d), clamp(d * 0.9, 3, 16), h.position);
-            const tip = pointOf(h, new THREE.Vector3(0, 0.3, 0));
-            const lb = toLocal(other, tip);
-            try { fixedJoint(h, other, [0, 0.3, 0], [lb.x, lb.y, lb.z]); } catch (err) { /* ignore */ }
-          }
-        };
         recoil(e, dir, 3); flash(e, dir); Game.audio?.play?.('shot');
       },
     }),

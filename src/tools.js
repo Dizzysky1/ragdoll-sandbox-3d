@@ -284,16 +284,315 @@ function localAnchor(e, worldPoint) {
   return [l.x, l.y, l.z];
 }
 
+// ── held weapons: hold-and-aim mode ──────────────────────────────────────────
+// A gun lying on the floor is a useless prop — it points wherever it fell. So a
+// weapon picked up with the Grab tool *latches*: it keeps following the cursor
+// after the mouse is released, steers its muzzle down the aim ray, and the left
+// mouse button becomes the trigger.
+//
+//   LMB on a weapon ....... pick it up (hold mode). No shot is fired on pickup.
+//   LMB while holding ..... FIRE. Hold it down for automatics, click for semi.
+//   mouse move ............ reposition + aim (the gun rides the cursor ray)
+//   wheel ................. push / pull the hold distance
+//   R ..................... reload   (R still rotates a non-weapon prop)
+//   Esc / switch tool ..... drop it back to being a normal prop
+//
+// Orientation is driven with angular-velocity steering under an acceleration
+// cap, never by writing the rotation directly: the gun still collides, still
+// gets shoved, and a recoil torque impulse visibly kicks the muzzle before the
+// controller hauls it back on target.
+const HOLD = {
+  minY: 1.0,          // never let a held gun sag into the dirt
+  minDist: 2.2, maxDist: 40,
+  gain: 10,           // rad/s of correction per rad of angular error
+  maxRate: 11,        // rad/s cap — stops it whipping round
+  maxAccel: 90,       // rad/s² cap — the slack that lets recoil read
+  deadzone: 0.004,    // rad (0.23°) — stop fighting once it is on target
+  angDamp: 1.4,
+};
+
+const UP = new THREE.Vector3(0, 1, 0);
+const ORIGIN = new THREE.Vector3(0, 0, 0);
+const _m4 = new THREE.Matrix4();
+
+const Weapon = {
+  entity: null, w: null,
+  dist: 5,
+  triggerDown: false,
+  recoil: 0,                       // 0..1, drives crosshair bloom
+  hit: 0,                          // 0..1, hit-marker flash
+  aimPoint: new THREE.Vector3(),
+  aimDir: new THREE.Vector3(0, 0, -1),
+  fixQ: new THREE.Quaternion(),    // local-forward → -Z correction
+  lastAmmo: 0, lastCd: 0,
+  aimEnt: null,                    // whatever the crosshair is over right now
+  prevEnt: null, prevHp: 0,        // …and its health as of last frame
+  probes: [],                      // pending hit confirmations for slow bullets
+};
+
+function weaponOf(e) {
+  const w = e && !e.removed && e.userData ? e.userData.weapon : null;
+  if (!w) return null;
+  return (typeof w.fire === 'function' || typeof w.setTrigger === 'function') ? w : null;
+}
+
+function numAmmo(w) { return typeof w.ammo === 'number' ? w.ammo : Infinity; }
+
+function muzzleLocal(w) {
+  const m = w && w.muzzle;
+  if (!m) return new THREE.Vector3(0, 0, -0.4);
+  if (Array.isArray(m)) return new THREE.Vector3(m[0] || 0, m[1] || 0, m[2] || 0);
+  return new THREE.Vector3(m.x || 0, m.y || 0, m.z || 0);
+}
+
+function muzzleWorld(e, w) {
+  e.object3d.updateMatrixWorld(true);
+  return e.object3d.localToWorld(muzzleLocal(w));
+}
+
+// The contract says local forward is -Z, but derive it from the muzzle offset
+// anyway so a weapon built on another axis still aims correctly.
+function forwardLocal(w) {
+  const m = muzzleLocal(w);
+  if (m.lengthSq() < 1e-6) return new THREE.Vector3(0, 0, -1);
+  const ax = Math.abs(m.x), ay = Math.abs(m.y), az = Math.abs(m.z);
+  if (az >= ax && az >= ay) return new THREE.Vector3(0, 0, Math.sign(m.z) || -1);
+  if (ax >= ay) return new THREE.Vector3(Math.sign(m.x) || 1, 0, 0);
+  return new THREE.Vector3(0, Math.sign(m.y) || 1, 0);
+}
+
+export function holdWeapon(e, dist) {
+  const w = weaponOf(e);
+  if (!w || !isGrabbable(e)) return false;
+  if (Weapon.entity && Weapon.entity !== e) releaseWeapon(false);
+  Weapon.entity = e;
+  Weapon.w = w;
+  Weapon.dist = THREE.MathUtils.clamp(dist || 5, HOLD.minDist, 12);
+  Weapon.triggerDown = false;
+  Weapon.recoil = 0;
+  Weapon.hit = 0;
+  Weapon.lastAmmo = numAmmo(w);
+  Weapon.lastCd = w.cd || 0;
+  Weapon.probes.length = 0;
+  Weapon.aimEnt = null; Weapon.prevEnt = null; Weapon.prevHp = 0;
+  Weapon.fixQ.setFromUnitVectors(forwardLocal(w), new THREE.Vector3(0, 0, -1));
+
+  // Hang the gun from its centre of mass, not from its mesh origin. A gun is a
+  // compound body (receiver + barrel + grip + stock) so the two are metres
+  // apart in spirit — pulling on the origin leaks a constant torque that the
+  // aim controller can only balance at a couple of degrees of permanent droop.
+  grab.body = e;
+  grab.local.set(0, 0, 0);
+  try {
+    const c = e.rb.worldCom ? e.rb.worldCom() : e.rb.translation();
+    e.object3d.updateMatrixWorld(true);
+    grab.local.copy(e.object3d.worldToLocal(new THREE.Vector3(c.x, c.y, c.z)));
+  } catch (err) { grab.local.set(0, 0, 0); }
+  grab.dist = Weapon.dist;
+  grab.rotating = false;
+  grab.oldAngDamp = e.rb.angularDamping?.() ?? 0.15;
+  e.rb.setAngularDamping?.(HOLD.angDamp);
+  if (e.frozen) e.setFrozen(false);
+  e.rb.wakeUp();
+
+  Tools.version++;
+  Game.audio?.play?.('click');
+  toast(`${e.name} up — LMB fire · R reload · Esc drop`);
+  return true;
+}
+
+export function releaseWeapon(announce = true) {
+  const e = Weapon.entity, w = Weapon.w;
+  if (!e) return false;
+  Weapon.entity = null;
+  Weapon.w = null;
+  Weapon.triggerDown = false;
+  Weapon.probes.length = 0;
+  Weapon.aimEnt = null; Weapon.prevEnt = null; Weapon.prevHp = 0;
+  if (w) { try { w.setTrigger?.(false); } catch (err) { /* weapon module churn */ } }
+  if (e && !e.removed) e.rb.setAngularDamping?.(grab.oldAngDamp ?? 0.15);
+  if (grab.body === e) grab.body = null;
+  hidePreviewLine();
+  Tools.version++;
+  if (announce && e) toast(`dropped ${e.name}`);
+  return true;
+}
+
+/** LMB / Ctrl / Enter → weapon trigger. `alt` routes to altFire when present. */
+export function setWeaponTrigger(on, alt) {
+  const w = Weapon.w;
+  if (!w) return false;
+  Weapon.triggerDown = !!on;
+  try {
+    if (alt && w.altFire) { if (on) w.altFire(); }
+    else if (w.setTrigger) w.setTrigger(!!on);
+    else if (on && w.fire) w.fire();
+  } catch (err) { console.error('[tools] weapon trigger', err); }
+  Tools.version++;
+  return true;
+}
+
+export function reloadHeldWeapon() {
+  const e = Weapon.entity || (weaponOf(Tools.selection) ? Tools.selection : null);
+  const w = weaponOf(e);
+  if (!w) return false;
+  if (typeof w.reload !== 'function') return false;
+  if (w.reloading > 0) { toast('already reloading'); return false; }
+  if (isFinite(numAmmo(w)) && numAmmo(w) >= w.maxAmmo) { toast('magazine full'); return false; }
+  const ok = w.reload();
+  if (ok !== false) { Game.audio?.play?.('click'); toast(`reloading ${e.name}`); }
+  Tools.version++;
+  return true;
+}
+
+/** The weapon a trigger press should act on: held first, then the selection. */
+export function weaponTarget() {
+  if (Weapon.entity && !Weapon.entity.removed) return Weapon.entity;
+  const s = Tools.selection;
+  return (s && !s.removed && weaponOf(s)) ? s : null;
+}
+
+// Steer the muzzle onto the cursor ray with capped angular acceleration.
+function aimHeldWeapon(e, w, ray, step) {
+  const muzzle = muzzleWorld(e, w);
+
+  // what the cursor is actually pointing at — the gun is never a target
+  const hit = pick(ray, e);
+  const aimPoint = hit ? hit.point.clone() : fallbackPoint(ray, 60);
+  const dir = aimPoint.clone().sub(muzzle);
+  if (dir.lengthSq() < 0.25) dir.copy(ray.dir);
+  else {
+    dir.normalize();
+    if (dir.dot(ray.dir) < 0.15) dir.copy(ray.dir);   // aim point is behind the muzzle
+  }
+  dir.normalize();
+  Weapon.aimPoint.copy(aimPoint);
+  Weapon.aimDir.copy(dir);
+  Weapon.aimEnt = (hit && hit.entity && !isWorld(hit.entity)) ? hit.entity : null;
+
+  // desired orientation: local forward down `dir`, roll levelled against world up
+  _m4.lookAt(ORIGIN, dir, UP);
+  const qWant = new THREE.Quaternion().setFromRotationMatrix(_m4).multiply(Weapon.fixQ);
+
+  const r = e.rb.rotation();
+  const qNow = new THREE.Quaternion(r.x, r.y, r.z, r.w);
+  const qErr = qWant.multiply(qNow.invert()).normalize();
+  if (qErr.w < 0) { qErr.x = -qErr.x; qErr.y = -qErr.y; qErr.z = -qErr.z; qErr.w = -qErr.w; }
+
+  const s = Math.sqrt(Math.max(0, 1 - qErr.w * qErr.w));
+  let ex = 0, ey = 0, ez = 0;
+  if (s > 1e-5) {
+    const k = (2 * Math.atan2(s, qErr.w)) / s;
+    ex = qErr.x * k; ey = qErr.y * k; ez = qErr.z * k;
+  }
+
+  const errLen = Math.hypot(ex, ey, ez);
+  let tx = 0, ty = 0, tz = 0;
+  if (errLen > HOLD.deadzone) {
+    const g = Math.min(HOLD.gain, HOLD.maxRate / errLen);
+    tx = ex * g; ty = ey * g; tz = ez * g;
+  }
+
+  const av = e.rb.angvel();
+  let dx = tx - av.x, dy = ty - av.y, dz = tz - av.z;
+  const dl = Math.hypot(dx, dy, dz);
+  const maxD = HOLD.maxAccel * step;
+  if (dl > maxD && dl > 1e-6) { const f = maxD / dl; dx *= f; dy *= f; dz *= f; }
+  e.rb.setAngvel({ x: av.x + dx, y: av.y + dy, z: av.z + dz }, true);
+  e.rb.wakeUp();
+}
+
+// A shot is anything that spends ammo or resets the cooldown — that way this
+// keeps working no matter how weapons.js implements fire() this week, and it
+// also catches shots fired from the Ctrl/Enter binding in main.js.
+function trackShots(e, w, dt) {
+  const ammo = numAmmo(w);
+  const cd = w.cd || 0;
+  const fired = (ammo < Weapon.lastAmmo) || (cd > Weapon.lastCd + 1e-4);
+  Weapon.lastAmmo = ammo;
+  Weapon.lastCd = cd;
+
+  Weapon.recoil = Math.max(0, Weapon.recoil - dt * 2.6);
+  Weapon.hit = Math.max(0, Weapon.hit - dt * 2.4);
+
+  if (fired) {
+    Weapon.recoil = Math.min(1, Weapon.recoil + 0.55);
+    // A hitscan weapon has already applied its damage by the time we get here
+    // (fire() runs in the entity onUpdate pass, this runs in the tools pass),
+    // so the only honest baseline is last frame's health for whatever the
+    // crosshair was over.
+    const prev = Weapon.prevEnt;
+    if (prev && (prev.removed || prev.health < Weapon.prevHp - 0.01)) Weapon.hit = 1;
+    // …and a projectile weapon lands later, so also watch what is downrange.
+    const h = pick({ origin: muzzleWorld(e, w), dir: Weapon.aimDir.clone() }, e, 250);
+    const t = h && h.entity;
+    if (t && !isWorld(t) && typeof t.health === 'number') {
+      Weapon.probes.push({ e: t, hp: t.health, t: 0.9 });
+      if (Weapon.probes.length > 10) Weapon.probes.shift();
+    }
+  }
+
+  // hit marker: truthful, not predicted — we watch the target's health drop
+  for (let i = Weapon.probes.length - 1; i >= 0; i--) {
+    const p = Weapon.probes[i];
+    p.t -= dt;
+    if (!p.e || p.e.removed || p.e.health < p.hp - 0.01) {
+      Weapon.hit = 1;
+      Weapon.probes.splice(i, 1);
+    } else if (p.t <= 0) Weapon.probes.splice(i, 1);
+  }
+
+  // baseline for the next frame, captured after this frame's damage settled
+  Weapon.prevEnt = Weapon.aimEnt;
+  Weapon.prevHp = (Weapon.aimEnt && !Weapon.aimEnt.removed) ? Weapon.aimEnt.health : 0;
+}
+
+function weaponHUDState() {
+  const held = (Weapon.entity && !Weapon.entity.removed) ? Weapon.entity : null;
+  const sel = (!held && Tools.selection && !Tools.selection.removed && weaponOf(Tools.selection))
+    ? Tools.selection : null;
+  const e = held || sel;
+  const w = weaponOf(e);
+  if (!e || !w) return null;
+  const ammo = numAmmo(w);
+  const reloadT = w.reloading > 0 ? w.reloading : 0;
+  const reloadFull = w.reloadTime || 1.6;
+  return {
+    entity: e,
+    name: e.name || 'Weapon',
+    kind: w.kind || 'gun',
+    ammo, maxAmmo: (typeof w.maxAmmo === 'number' ? w.maxAmmo : 0),
+    infinite: !isFinite(ammo),
+    auto: !!w.auto,
+    rpm: w.rpm | 0,
+    reloading: reloadT,
+    reloadFrac: reloadT > 0 ? THREE.MathUtils.clamp(1 - reloadT / reloadFull, 0, 1) : 0,
+    empty: isFinite(ammo) && ammo <= 0,
+    held: !!held,
+    firing: held ? Weapon.triggerDown : false,
+    recoil: held ? Weapon.recoil : 0,
+    hit: held ? Weapon.hit : 0,
+    dist: Weapon.dist,
+  };
+}
+
 // ── TOOL: grab ───────────────────────────────────────────────────────────────
 const grab = {
   id: 'grab', name: 'Grab', icon: '🖐️', key: '1', alt: 'G',
-  hint: 'Drag bodies around. Wheel = push/pull · hold R = rotate',
+  hint: 'Drag bodies · pick up a gun to aim it, then LMB fires · R reload / rotate',
   body: null, dist: 6, local: new THREE.Vector3(), oldAngDamp: 0.15, rotating: false,
 
   onDown(ctx) {
+    // already holding a gun? then the mouse is a trigger, not a hand.
+    if (Weapon.entity && !Weapon.entity.removed) {
+      setWeaponTrigger(true, keys.has('shift'));
+      return true;
+    }
     const hit = ctx.hit;
     if (!hit || !isGrabbable(hit.entity)) return false;
     const e = hit.entity;
+    if (weaponOf(e)) return holdWeapon(e, hit.distance);
+
     this.body = e;
     this.dist = Math.max(1.2, hit.distance);
     e.object3d.updateMatrixWorld(true);
@@ -307,6 +606,11 @@ const grab = {
   },
 
   onUp() {
+    // a held weapon stays held — releasing only lets the trigger go
+    if (Weapon.entity && !Weapon.entity.removed) {
+      if (Weapon.triggerDown) setWeaponTrigger(false);
+      return;
+    }
     if (!this.body) return;
     if (!this.body.removed) this.body.rb.setAngularDamping?.(this.oldAngDamp);
     this.body = null;
@@ -314,24 +618,34 @@ const grab = {
     hidePreviewLine();
   },
 
+  onDeactivate() { releaseWeapon(false); },
+
   onWheel(ev) {
     if (!this.body) return false;
-    this.dist = THREE.MathUtils.clamp(this.dist * (1 - Math.sign(ev.deltaY) * 0.1), 1.0, 90);
+    this.dist = THREE.MathUtils.clamp(this.dist * (1 - Math.sign(ev.deltaY) * 0.1),
+      Weapon.entity ? HOLD.minDist : 1.0, Weapon.entity ? HOLD.maxDist : 90);
+    if (Weapon.entity) { Weapon.dist = this.dist; Tools.version++; }
     return true;
   },
 
   update(dt) {
     const e = this.body;
     if (!e) return;
-    if (e.removed) { this.body = null; return; }
+    if (e.removed) { this.body = null; if (Weapon.entity === e) releaseWeapon(false); return; }
     const step = Math.min(dt, 1 / 30);
     const ray = screenRay(mouse.x, mouse.y);
     const target = _v1.copy(ray.origin).addScaledVector(ray.dir, this.dist);
 
     e.object3d.updateMatrixWorld(true);
 
-    // hold R to spin the held object with the mouse
-    if (keys.has('r')) {
+    const wep = (Weapon.entity === e) ? Weapon.w : null;
+    if (wep) {
+      // held guns keep aiming height instead of being dragged into the floor
+      if (target.y < HOLD.minY) target.y = HOLD.minY;
+      aimHeldWeapon(e, wep, ray, step);
+      trackShots(e, wep, dt);
+      this.rotating = false;
+    } else if (keys.has('r')) {
       this.rotating = true;
       const dx = mouse.x - mouse.px, dy = mouse.y - mouse.py;
       mouse.px = mouse.x; mouse.py = mouse.y;   // consume the delta once
@@ -370,7 +684,8 @@ const grab = {
 
     const m = Math.min(e.mass, 60);
     e.applyImpulse(acc.multiplyScalar(m * step), grabWorld);
-    setPreviewLine(grabWorld, target);
+    // the drag line is noise once the crosshair is doing the talking
+    if (wep) hidePreviewLine(); else setPreviewLine(grabWorld, target);
   },
 };
 
@@ -394,8 +709,16 @@ const spawn = {
     if (!key || !ITEMS || !ITEMS[key]) { toast('pick an item from the palette first'); return false; }
     const { p } = this.point(ray);
     try {
-      spawnItem(key, { x: p.x, y: p.y, z: p.z });
+      const made = spawnItem(key, { x: p.x, y: p.y, z: p.z });
       Game.audio?.play?.('spawn');
+      // a dropped gun is a useless prop until someone picks it up — say so, once
+      if (!Tools.taughtAiming) {
+        const first = Array.isArray(made) ? made[0] : made;
+        if (weaponOf(first)) {
+          Tools.taughtAiming = true;
+          toast('Grab (1) the weapon to aim it — then left-click to fire');
+        }
+      }
     } catch (err) {
       console.error('[tools] spawn failed', key, err);
       toast(`could not spawn ${key}`);
@@ -784,10 +1107,13 @@ export const GLOBAL_KEYS = [
   { keys: '1 – 0', desc: 'Switch tool (the toolbar shows every tool and its letter)' },
   { keys: 'LMB', desc: 'Use the active tool' },
   { keys: 'RMB / MMB', desc: 'Camera orbit / pan — never captured by tools' },
-  { keys: 'Esc', desc: 'Back to Grab, cancel a pending weld/rope, close this panel' },
-  { keys: 'Wheel', desc: 'Grab: push/pull the held body · Force: power · otherwise camera dolly' },
+  { keys: 'LMB on a gun', desc: 'SHOOTING — Grab (1) a weapon to pick it up. It then aims wherever your cursor points; left-click FIRES (hold for automatics). No shot on pickup.' },
+  { keys: 'R', desc: 'Reload the weapon you are holding' },
+  { keys: 'Esc', desc: 'Drop the held weapon · back to Grab · cancel a weld/rope · close this panel' },
+  { keys: 'Ctrl / Enter', desc: 'Alternate trigger for the held or selected weapon (Shift = alt-fire)' },
+  { keys: 'Wheel', desc: 'Grab: push/pull the held body or gun · Force: power · otherwise camera dolly' },
   { keys: 'Shift + Wheel', desc: 'Spawn distance, brush radius, shock power, wind radius, paint colour' },
-  { keys: 'R', desc: 'Hold while grabbing to rotate the held body with the mouse' },
+  { keys: 'R (prop)', desc: 'Hold while grabbing a non-weapon prop to rotate it with the mouse' },
   { keys: 'Shift', desc: 'Hold with Spawn to place items repeatedly' },
   { keys: '[  ]', desc: 'Spawn distance' },
   { keys: 'Del / ⌫', desc: 'Delete the selected body' },
@@ -824,9 +1150,21 @@ export const Tools = {
   muted: false,
   version: 0,   // bumped whenever something the UI shows changes
 
+  // ── weapons ──
+  weapon: null,          // HUD snapshot, rebuilt every frame (null = no weapon in hand)
+  taughtAiming: false,
+  get heldWeapon() { return Weapon.entity; },
+  get aimPoint() { return Weapon.aimPoint; },
+  holdWeapon,
+  releaseWeapon,
+  setWeaponTrigger,
+  reloadHeldWeapon,
+  weaponTarget,
+
   setActive(id) {
     const t = BY_ID.get(id);
     if (!t || t === this.activeTool) return;
+    releaseWeapon(false);
     this.activeTool?.onDeactivate?.();
     this.activeTool = t;
     this.active = t.id;
@@ -842,8 +1180,10 @@ export const Tools = {
     ensureGizmos();
     pruneJoints();
     if (this.selection && this.selection.removed) this.selection = null;
+    if (Weapon.entity && Weapon.entity.removed) releaseWeapon(false);
     if (marker) marker.visible = (this.active === 'spawn') && !overUI;
     this.activeTool?.update?.(dt);
+    this.weapon = weaponHUDState();
     updateSelectionBox();
   },
 
@@ -857,6 +1197,7 @@ export const Tools = {
 
 // ── world-level actions (used by ui.js and the keyboard) ─────────────────────
 export function clearAll() {
+  releaseWeapon(false);
   for (const rec of [...Tools.joints]) destroyJointRecord(rec);
   Tools.joints.length = 0;
   Tools.selection = null;
@@ -994,15 +1335,25 @@ function onKeyDown(ev) {
   for (const t of TOOLS) {
     const digit = /^[0-9]$/.test(t.key);
     if ((digit && ev.key === t.key) || (t.alt && k === t.alt.toLowerCase())) {
-      Tools.setActive(t.id);
-      toast(`${t.icon} ${t.name}`);
+      // pressing Grab again while a gun is in hand puts it back down
+      if (t.id === Tools.active && t.id === 'grab' && Weapon.entity) releaseWeapon(true);
+      else { Tools.setActive(t.id); toast(`${t.icon} ${t.name}`); }
       ev.preventDefault();
       return;
     }
   }
 
   switch (k) {
+    // R reloads whatever weapon is in hand. Only a *non-weapon* prop still uses
+    // R-drag to rotate, and that path reads the key set directly in grab.update.
+    case 'r':
+      if (!ev.repeat && (Weapon.entity || weaponOf(Tools.selection))) {
+        reloadHeldWeapon();
+        ev.preventDefault();
+      }
+      break;
     case 'escape':
+      if (Weapon.entity) { releaseWeapon(true); break; }
       Tools.activeTool?.onDeactivate?.();
       Tools.setActive('grab');
       (uiHooks.closeHelp || Game.ui?.closeHelp)?.call(null);
@@ -1030,7 +1381,12 @@ function onKeyUp(ev) {
   if (!ev.shiftKey) keys.delete('shift');
 }
 
-function onBlur() { keys.clear(); pointerDown = false; consumed = false; }
+function onBlur() {
+  keys.clear();
+  pointerDown = false;
+  consumed = false;
+  if (Weapon.triggerDown) setWeaponTrigger(false);   // never leave an auto firing
+}
 
 let inited = false;
 export function initTools(canvas) {
@@ -1051,6 +1407,7 @@ export function initTools(canvas) {
 
   onEntityRemoved((e) => {
     if (Tools.selection === e) Tools.selection = null;
+    if (Weapon.entity === e) releaseWeapon(false);
     if (grab.body === e) grab.body = null;
     if (force.body === e) force.body = null;
     if (weld.first === e) weld.cancel();

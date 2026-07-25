@@ -12,6 +12,7 @@
 import * as THREE from 'three';
 import { Game } from './game.js';
 import { removeJoint, raycast } from './physics.js';
+import { updateAnatomyDebris, clearAnatomyDebris } from './anatomy.js';
 
 // ── tuning ───────────────────────────────────────────────────────────────────
 export const GORE_CFG = {
@@ -21,6 +22,8 @@ export const GORE_CFG = {
   bloodPerRate: 0.022,     // bloodLevel drained per rate-unit per second
   clotRate: 0.35,          // exponential decay of a normal wound
   severClotRate: 0.055,    // severed stumps barely clot
+  arterialClotRate: 0.02,  // a cut artery essentially does not clot
+  pulseRate: 1.7,          // heartbeats per second for arterial spray
   dropletInterval: 0.34,   // bleed "units" between emitted droplets
   poolInterval: 0.9,       // seconds between ground pools per wound
 };
@@ -52,8 +55,11 @@ function limbPoint(limb) {
  * @param {Entity} limb   the bleeding entity (usually kind:'limb')
  * @param {number} amount damage magnitude that caused it
  * @param {THREE.Vector3=} point world-space wound position
+ * @param {{arterial?:boolean, rate?:number}=} opts
+ *        `arterial` makes the wound spray in pulses instead of trickling —
+ *        anatomy.js sets it when a bullet opens an artery.
  */
-export function bleed(limb, amount, point) {
+export function bleed(limb, amount, point, opts) {
   if (!limb || limb.removed || !(amount > 0)) return null;
 
   let w = bleeders.get(limb.id);
@@ -67,6 +73,7 @@ export function bleed(limb, amount, point) {
     w = {
       limb, ragdoll: limb.owner && limb.owner.isRagdoll ? limb.owner : null,
       rate: 0, ttl: 0, acc: 0, poolT: rnd(0, GORE_CFG.poolInterval), severed: false,
+      arterial: false, pulse: rnd(0, 6.28),
       local: new THREE.Vector3(),
     };
     bleeders.set(limb.id, w);
@@ -75,6 +82,10 @@ export function bleed(limb, amount, point) {
 
   w.rate = Math.min(w.rate + amount * 0.06, 3.2);
   w.ttl = Math.max(w.ttl, 3 + amount * 0.14);
+  if (opts) {
+    if (opts.arterial) { w.arterial = true; w.ttl = Math.max(w.ttl, 999); }
+    if (opts.rate) w.rate = Math.max(w.rate, Math.min(opts.rate, 3.2));
+  }
 
   // remember the wound position in the limb's local frame so the spray follows it
   const p = point || limbPoint(limb);
@@ -137,9 +148,17 @@ export function sever(ragdoll, limbName, point) {
   const p = point ? _v0.copy(point) : limbPoint(limb);
   const cut = new THREE.Vector3(p.x, p.y, p.z);
 
-  // stumps on both sides of the cut
+  // stumps on both sides of the cut — raw meat ring plus the bone sticking out
+  // of it, so a severed arm visibly carries its humerus.
   addStump(limb, rec.b, stumpRadius(limb));
   if (parent && !parent.removed) addStump(parent, rec.a, stumpRadius(parent) * 0.9);
+  const anat = ragdoll.anatomy;
+  if (anat) {
+    try {
+      anat.exposeBone(limb, rec.b);
+      if (parent && !parent.removed) anat.exposeBone(parent, rec.a);
+    } catch (e) { console.warn('[gore] exposeBone', e); }
+  }
 
   // heavy, slow-clotting bleeding on both ends
   const wa = bleed(limb, 42, cut);
@@ -258,6 +277,13 @@ export function gib(limb) {
 
   bleeders.delete(limb.id);
 
+  // Everything the limb was carrying comes out: organs become squishy debris,
+  // bones become bone fragments.  This is what makes a gibbed torso readable.
+  if (ragdoll && ragdoll.anatomy) {
+    try { ragdoll.anatomy.spillFrom(limb, pos); }
+    catch (e) { console.warn('[gore] spillFrom', e); }
+  }
+
   const n = 4 + ((Math.random() * 4) | 0);
   const size = Math.cbrt(Math.max(0.0008, limb.volume || 0.004));
   const out = [];
@@ -338,7 +364,8 @@ function _tick(dt) {
       const limb = w.limb;
       if (!limb || limb.removed) { bleeders.delete(id); continue; }
 
-      const decay = w.severed ? GORE_CFG.severClotRate : GORE_CFG.clotRate;
+      const decay = w.arterial ? GORE_CFG.arterialClotRate
+        : w.severed ? GORE_CFG.severClotRate : GORE_CFG.clotRate;
       w.rate *= Math.exp(-dt * decay);
       w.ttl -= dt;
 
@@ -347,16 +374,39 @@ function _tick(dt) {
         rag.bloodLevel = Math.max(0, rag.bloodLevel - w.rate * dt * GORE_CFG.bloodPerRate);
       }
 
-      // droplets
-      w.acc += w.rate * dt;
-      if (w.acc >= GORE_CFG.dropletInterval) {
-        w.acc = 0;
-        const p = woundPoint(w, _v1);
-        const v = limb.rb.linvel();
-        _v0.set(v.x * 0.2 + rnd(-0.5, 0.5), v.y * 0.2 + rnd(-0.2, 0.8), v.z * 0.2 + rnd(-0.5, 0.5));
-        if (_v0.lengthSq() < 1e-6) _v0.set(0, -1, 0);
-        _v0.normalize();
-        Game.fx?.blood?.(p.clone(), _v0.clone(), clamp(w.rate * 6, 2, 18));
+      // droplets — a cut artery spits in time with the heartbeat instead of
+      // dribbling, so an arterial wound reads completely differently on screen
+      if (w.arterial) {
+        const prev = w.pulse;
+        w.pulse += dt * GORE_CFG.pulseRate * Math.PI * 2;
+        if (Math.floor(w.pulse / (Math.PI * 2)) !== Math.floor(prev / (Math.PI * 2))) {
+          const p = woundPoint(w, _v1);
+          const v = limb.rb.linvel();
+          // spray out along the wound's own outward direction, hard
+          _v0.copy(w.local);
+          if (_v0.lengthSq() < 1e-6) _v0.set(0, 1, 0);
+          _v0.normalize();
+          if (limb.object3d) {
+            limb.object3d.updateMatrixWorld();
+            _v0.transformDirection(limb.object3d.matrixWorld);
+          }
+          _v0.x += v.x * 0.12 + rnd(-0.25, 0.25);
+          _v0.y += v.y * 0.12 + rnd(0.25, 0.7);
+          _v0.z += v.z * 0.12 + rnd(-0.25, 0.25);
+          _v0.normalize();
+          Game.fx?.blood?.(p.clone(), _v0.clone(), clamp(w.rate * 14, 8, 34));
+        }
+      } else {
+        w.acc += w.rate * dt;
+        if (w.acc >= GORE_CFG.dropletInterval) {
+          w.acc = 0;
+          const p = woundPoint(w, _v1);
+          const v = limb.rb.linvel();
+          _v0.set(v.x * 0.2 + rnd(-0.5, 0.5), v.y * 0.2 + rnd(-0.2, 0.8), v.z * 0.2 + rnd(-0.5, 0.5));
+          if (_v0.lengthSq() < 1e-6) _v0.set(0, -1, 0);
+          _v0.normalize();
+          Game.fx?.blood?.(p.clone(), _v0.clone(), clamp(w.rate * 6, 2, 18));
+        }
       }
 
       // pooling
@@ -384,6 +434,9 @@ function _tick(dt) {
       if (c.t > GORE_CFG.chunkLife) { Game.remove(c.ent); chunks.splice(i, 1); }
     }
   }
+
+  // ── loose organs / bone fragments age on the same clock ──
+  updateAnatomyDebris(dt);
 }
 
 // ── introspection (handy for the UI / debugging) ─────────────────────────────
@@ -395,4 +448,5 @@ export function clearGore() {
   for (const c of chunks) if (c.ent && !c.ent.removed) Game.remove(c.ent);
   chunks.length = 0;
   bleeders.clear();
+  clearAnatomyDebris();
 }
