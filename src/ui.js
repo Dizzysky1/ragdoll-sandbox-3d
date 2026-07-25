@@ -16,6 +16,8 @@ let toolbar;
 let props, pName, pKindIcon, pMat, pMassVal, pSpeedVal, pHpFill, pHpTxt, pStateTxt;
 let btnFreeze, btnDelete, btnIgnite, btnShock, btnDupe;
 let help, toasts, tooltip, hint, hintIcon, hintSub;
+let weaponHud, wpIcon, wpName, wpMode, wpCur, wpMax, wpState, wpFill, wpKeys;
+let crosshair, xhTag;
 
 const toolBtns = new Map();     // id -> button
 const itemCards = [];           // {el, item, hay}
@@ -28,6 +30,7 @@ let collapsed = false;
 const last = {
   fps: -1, bodies: -1, tool: '', paused: null, slowmo: null, muted: null,
   sel: null, hp: 0, mass: 0, speed: 0, state: 0, mx: -1, my: -1, hintTxt: ' ', over: null,
+  wp: '', wpShown: null, xhShown: null, gap: -1, xhCls: '',
 };
 
 // ── number formatting ────────────────────────────────────────────────────────
@@ -332,6 +335,42 @@ function buildProps() {
   });
 }
 
+// ── build: weapon HUD + crosshair ────────────────────────────────────────────
+// Shown whenever a weapon is in hand (picked up with Grab) or merely selected.
+// The crosshair only appears in hold mode, because that is the only time the
+// muzzle actually tracks the cursor.
+function buildWeaponHud() {
+  weaponHud = el('div', 'panel', root);
+  weaponHud.id = 'weapon-hud';
+
+  const head = el('div', 'wp-head', weaponHud);
+  wpIcon = el('span', 'wp-icon', head, '🔫');
+  wpName = el('span', 'wp-name', head, '—');
+  wpMode = el('span', 'wp-mode', head, 'SEMI');
+
+  const ammo = el('div', 'wp-ammo', weaponHud);
+  wpCur = el('b', 'wp-cur', ammo, '0');
+  el('span', 'wp-slash', ammo, '/');
+  wpMax = el('span', 'wp-max', ammo, '0');
+  wpState = el('span', 'wp-state', ammo, '');
+
+  const bar = el('div', 'wp-bar', weaponHud);
+  wpFill = el('div', 'wp-fill', bar);
+
+  wpKeys = el('div', 'wp-keys', weaponHud);
+}
+
+function buildCrosshair() {
+  crosshair = el('div', null, root);
+  crosshair.id = 'crosshair';
+  el('div', 'xh-dot', crosshair);
+  for (const d of ['up', 'dn', 'lf', 'rt']) el('div', `xh-l ${d}`, crosshair);
+  const hitm = el('div', 'xh-hit', crosshair);
+  el('span', null, hitm);
+  el('span', null, hitm);
+  xhTag = el('div', 'xh-tag', crosshair, '');
+}
+
 // ── build: help overlay ──────────────────────────────────────────────────────
 function buildHelp() {
   help = el('div', null, root);
@@ -345,6 +384,11 @@ function buildHelp() {
   const body = el('div', 'help-body', card);
 
   const left = el('div', 'help-col', body);
+  const shootNote = el('div', 'help-note shoot', left);
+  shootNote.innerHTML =
+    '<b>How to shoot</b> Pick the Grab tool <kbd>1</kbd> and left-click a gun to pick it up — '
+    + 'it then aims wherever your cursor points. <kbd>LMB</kbd> fires (hold it down for automatics), '
+    + '<kbd>R</kbd> reloads, <kbd>Wheel</kbd> pushes it further out, <kbd>Esc</kbd> drops it.';
   el('div', 'help-sub', left, 'TOOLS');
   const tg = el('div', 'help-grid', left);
   for (const t of TOOLS) {
@@ -428,8 +472,10 @@ export function initUI() {
   buildPalette();
   buildToolbar();
   buildProps();
+  buildWeaponHud();
   buildHelp();
   buildCursor();
+  buildCrosshair();
 
   toasts = el('div', null, root);
   toasts.id = 'toasts';
@@ -536,17 +582,90 @@ export function updateUI(dt) {
     }
   }
 
+  // ── weapon HUD + crosshair ──
+  updateWeapon(T);
+
   // ── cursor hint ──
   const m = T.mouse || { x: 0, y: 0 };
   if (m.x !== last.mx || m.y !== last.my) {
     last.mx = m.x; last.my = m.y;
     hint.style.transform = `translate3d(${m.x}px, ${m.y}px, 0)`;
+    crosshair.style.transform = `translate3d(${m.x}px, ${m.y}px, 0)`;
   }
   const over = !!T.overUI;
-  if (over !== last.over) { last.over = over; hint.classList.toggle('hide', over); }
+  const aiming = !!(T.weapon && T.weapon.held);
+  if (over !== last.over || aiming !== last.xhShown) {
+    last.over = over;
+    // the tool cursor and the crosshair would just fight for the same pixels
+    hint.classList.toggle('hide', over || aiming);
+  }
 
   const txt = hintTextFor(T.activeTool || {});
   if (txt !== last.hintTxt) { last.hintTxt = txt; hintSub.textContent = txt; }
+}
+
+const AMMO_ICON = { gun: '🔫', melee: '🔪', explosive: '💣', launcher: '🚀', energy: '⚡' };
+
+function updateWeapon(T) {
+  const wp = T.weapon || null;
+
+  const shown = !!wp;
+  if (shown !== last.wpShown) {
+    last.wpShown = shown;
+    weaponHud.classList.toggle('show', shown);
+  }
+
+  const aiming = !!(wp && wp.held);
+  if (aiming !== last.xhShown) {
+    last.xhShown = aiming;
+    crosshair.classList.toggle('show', aiming);
+  }
+  if (!wp) return;
+
+  // one cheap signature covers every text field in the panel
+  const ammoTxt = wp.infinite ? '∞' : String(Math.max(0, Math.round(wp.ammo)));
+  const maxTxt = wp.infinite ? '∞' : String(Math.round(wp.maxAmmo || 0));
+  const stateTxt = wp.reloading > 0 ? 'RELOADING'
+    : wp.empty ? 'EMPTY'
+      : wp.held ? '' : 'NOT HELD';
+  const sig = `${wp.name}|${ammoTxt}|${maxTxt}|${stateTxt}|${wp.auto}|${wp.held}|${wp.kind}`;
+  if (sig !== last.wp) {
+    last.wp = sig;
+    wpIcon.textContent = AMMO_ICON[wp.kind] || '🔫';
+    wpName.textContent = wp.name;
+    wpMode.textContent = wp.auto ? 'AUTO' : 'SEMI';
+    wpMode.className = 'wp-mode' + (wp.auto ? ' auto' : '');
+    wpCur.textContent = ammoTxt;
+    wpMax.textContent = maxTxt;
+    wpState.textContent = stateTxt;
+    weaponHud.classList.toggle('empty', !!wp.empty && wp.reloading <= 0);
+    weaponHud.classList.toggle('reloading', wp.reloading > 0);
+    weaponHud.classList.toggle('loose', !wp.held);
+    wpKeys.innerHTML = wp.held
+      ? '<kbd>LMB</kbd>fire <kbd>R</kbd>reload <kbd>Wheel</kbd>range <kbd>Esc</kbd>drop'
+      : '<kbd>1</kbd>Grab it to aim &amp; fire · <kbd>Ctrl</kbd>fire in place';
+  }
+
+  // bar: ammo remaining, or the reload sweep filling back up
+  const frac = wp.reloading > 0 ? wp.reloadFrac
+    : wp.infinite ? 1
+      : (wp.maxAmmo > 0 ? Math.max(0, wp.ammo) / wp.maxAmmo : 1);
+  wpFill.style.width = `${(frac * 100).toFixed(1)}%`;
+
+  if (!aiming) return;
+
+  // crosshair bloom: opens up with recoil, wider still while an auto is held down
+  const gap = Math.round(6 + wp.recoil * 15 + (wp.firing ? 2 : 0));
+  if (gap !== last.gap) { last.gap = gap; crosshair.style.setProperty('--gap', `${gap}px`); }
+
+  const cls = (wp.reloading > 0 ? 'reloading ' : '') + (wp.empty && wp.reloading <= 0 ? 'empty ' : '')
+    + (wp.hit > 0.02 ? 'hit' : '');
+  if (cls !== last.xhCls) {
+    last.xhCls = cls;
+    crosshair.className = `show ${cls}`;
+    xhTag.textContent = wp.reloading > 0 ? 'RELOADING' : (wp.empty ? 'EMPTY' : '');
+  }
+  if (wp.hit > 0.02) crosshair.style.setProperty('--hit', wp.hit.toFixed(2));
 }
 
 export default { initUI, updateUI, toast, toggleHelp, closeHelp };

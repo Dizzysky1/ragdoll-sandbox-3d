@@ -21,6 +21,7 @@ import {
   raycast, entitiesInSphere, onEntityRemoved, RAPIER, CFG,
 } from './physics.js';
 import { bleed, sever, gib, tickGoreIfIdle } from './gore.js';
+import { Anatomy } from './anatomy.js';
 
 // ── scratch ──────────────────────────────────────────────────────────────────
 const _q0 = new THREE.Quaternion();
@@ -331,6 +332,12 @@ export class Ragdoll {
     this.deathCause = null;
     this.removed = false;
 
+    // ── anatomy (filled in by _build) ──
+    this.anatomy = null;         // Anatomy instance — skeleton + organs
+    this.paralysis = null;       // null | 'neck' | 'chest' | 'abdomen'
+    this.legsOk = true;          // false once a leg bone breaks or the cord is cut
+    this._bleedHook = (limb, amount, point, opts) => bleed(limb, amount, point, opts);
+
     // ── muscles ──
     this.muscleStrength = clamp(opts.muscleStrength ?? rnd(0.78, 1.0), 0, 1);
     this.baseMuscle = this.muscleStrength;
@@ -484,6 +491,11 @@ export class Ragdoll {
     }
 
     this._standHeight = 1.00;  // pelvis height above ground when standing
+
+    // Skeleton + organs.  Pure data: no meshes are created until X-ray is on,
+    // and nothing here is touched again until the body actually takes damage.
+    try { this.anatomy = new Anatomy(this); } catch (e) { console.warn('[ragdoll] anatomy failed', e); }
+
     if (opts.limp) this.knockout(9999);
   }
 
@@ -538,7 +550,8 @@ export class Ragdoll {
     // 3. environment reactions (fire / electricity)
     this._hazards(dt);
 
-    // 4. vitals
+    // 4. vitals (+ organ physiology: bleeding, hypoxia, cardiac arrest)
+    if (this.anatomy && this.anatomy.active) this.anatomy.tick(dt);
     this._vitals(dt);
 
     // 5. death fade — muscles relax visibly over ~0.5 s
@@ -623,7 +636,7 @@ export class Ragdoll {
     if (this._tone !== undefined && Math.abs(e - this._tone) < 0.02) return;
     this._tone = e;
     for (const rec of this.joints) {
-      if (!rec.motorized || rec.severed || !rec.joint) continue;
+      if (!rec.motorized || rec.severed || rec.disabled || !rec.joint) continue;
       const m = rec.motor;
       try {
         rec.joint.configureMotorPosition(m[0],
@@ -665,7 +678,7 @@ export class Ragdoll {
     // ── joint muscles: action/reaction torque pairs across every ball joint ──
     const W = this.refTorque * gain;
     for (const rec of this.joints) {
-      if (rec.severed || !rec.muscle) continue;
+      if (rec.severed || rec.disabled || !rec.muscle) continue;
       const child = this.byName[rec.child];
       const parent = this.byName[rec.parent];
       if (!child || !parent || child.removed || parent.removed) continue;
@@ -693,7 +706,7 @@ export class Ragdoll {
 
     // ── root virtual torque: the one place we allow a "free" torque, so the
     //    pelvis has an absolute world reference to lean against ──
-    if (!pelvis.userData.detached) {
+    if (!pelvis.userData.detached && !pelvis.userData.limbDisabled) {
 
       const prq = pelvis.rb.rotation();
       _q1.set(prq.x, prq.y, prq.z, prq.w);
@@ -739,6 +752,16 @@ export class Ragdoll {
     const upFactor = clamp((this.uprightness - 0.30) / 0.45, 0, 1);
     this.downed = upFactor < 0.2 || contact < 0.5;
 
+    // ── STRUCTURE: a broken femur/tibia/pelvis or a cut spinal cord means the
+    // legs simply cannot carry the body any more.  `support` is what cancels
+    // body weight, so zeroing it drops the body under full gravity and it can
+    // never get back up — which is exactly what a broken leg does to a person.
+    if (this.legsOk === false) {
+      this.support = 0;
+      this._getUp = 0;
+      return;
+    }
+
     // A conscious human that has been knocked over spends a moment gathering
     // itself and then hauls itself back up: partial support + postural tone is
     // enough to lever the torso upright, after which normal standing takes over.
@@ -754,7 +777,7 @@ export class Ragdoll {
     // ── POSTURAL TONE: hold every limb near its standing orientation ──
     for (const l of this.limbs) {
       const ud = l.userData;
-      if (ud.detached) continue;
+      if (ud.detached || ud.limbDisabled) continue;
       const kp = POSE_KP[ud.limbName];
       if (!kp) continue;
       if (ud.tiltQ) _q0.copy(this.faceQ).multiply(ud.tiltQ);
@@ -926,7 +949,9 @@ export class Ragdoll {
       if (this.bloodLevel < 0.55) {
         const sev = (0.55 - this.bloodLevel) / 0.55;
         this.consciousness = Math.max(0, this.consciousness - dt * (0.10 + sev * 0.85));
-      } else if (this.consciousness < 1 && this.pain < 0.5 && this.stunned <= 0) {
+      } else if (this.consciousness < 1 && this.pain < 0.5 && this.stunned <= 0
+                 && !(this.anatomy && this.anatomy.suppressRecovery)) {
+        // no recovering from a punctured lung, a cut artery or a stopped heart
         this.consciousness = Math.min(1, this.consciousness + dt * 0.22);
       }
       if (this.bloodLevel <= 0.06) this.die('bled out');
@@ -951,6 +976,37 @@ export class Ragdoll {
     // fire/shock are already ticked in _hazards; avoid double-dipping
     if (type === 'fire') body *= 0.45;
     if (type === 'shock') body *= 0.4;
+
+    // ── ANATOMY: what did the hit actually go through? ───────────────────────
+    // With a bullet we get point+dir, so we walk that segment through the limb's
+    // own bone and organ volumes; without it (melee, blast, crush) we resolve by
+    // region instead.  Organ consequences (arrest, hypoxia, paralysis, arterial
+    // bleeding) are applied inside hitLimb — here we only use the result to
+    // decide how much *systemic* trauma the hit caused.
+    let anat = null;
+    if (this.anatomy && !detached && type !== 'shock') {
+      try { anat = this.anatomy.hitLimb(limb, amount, info); }
+      catch (e) { console.warn('[ragdoll] anatomy hit failed', e); }
+    }
+    this.lastOrganHit = anat && anat.organs.length ? anat.organs[anat.organs.length - 1] : null;
+
+    // A round that only found meat is far less systemically damaging than one
+    // that ploughed through an organ — that is the whole point of the model.
+    if (anat) {
+      if (anat.organs.length) {
+        let worst = 0;
+        for (const o of anat.organs) worst = Math.max(worst, o.frac);
+        body *= 1 + worst * 0.35 + (anat.organs.length - 1) * 0.08;
+      } else if (type === 'bullet' || type === 'laser') {
+        body *= 0.45;                       // through-and-through soft tissue
+      }
+      // The generic health pool must never upstage the organ model: no single
+      // hit may take a healthy body more than 60% of the way to dead by
+      // "trauma" alone.  Anything more lethal than that has to come from what
+      // the round actually destroyed (brain, heart, cord, artery) or from the
+      // limb being pulped outright, both handled below.
+      body = Math.min(body, this.maxHealth * 0.6);
+    }
 
     if (this.alive) this.health -= body;
 
@@ -988,8 +1044,10 @@ export class Ragdoll {
       // massively over-killed: pulp it
       if (severable || !CORE.has(name)) this._pending.push({ type: 'gib', limbName: name });
       else {
-        // torso obliterated -> instantly fatal and the body comes apart
+        // torso obliterated -> instantly fatal, the body comes apart and its
+        // insides come out with it
         bleed(limb, 90, info.point);
+        try { this.anatomy?.spillFrom(limb, info.point); } catch (e) { /* ignore */ }
         this.dismember(info.point);
         this.die('obliterated');
       }
@@ -998,11 +1056,12 @@ export class Ragdoll {
       else if (CORE.has(name)) this.die(name === 'chest' ? 'chest destroyed' : 'torso destroyed');
     }
 
-    // vital-organ lethality
+    // Vital lethality now comes almost entirely from the organ model above
+    // (brain / heart / cord / arteries).  These are the structural backstops:
+    // a limb pulped to zero health is gone regardless of what was inside it.
     if (this.alive && !detached) {
-      if (name === 'head' && (limb.health <= 0 || amount >= 30)) this.die('headshot');
+      if (name === 'head' && limb.health <= 0) this.die('head destroyed');
       else if (name === 'neck' && limb.health <= 0) this.die('broken neck');
-      else if (name === 'chest' && amount >= 55) this.die('heart destroyed');
     }
 
     if (this.alive && this.health <= 0) this.die('trauma');
@@ -1113,6 +1172,7 @@ export class Ragdoll {
   remove() {
     if (this.removed) return;
     this.removed = true;
+    try { this.anatomy?.dispose(); } catch (e) { /* already gone */ }
     for (const rec of this.joints) {
       if (!rec.severed) { removeJoint(rec.joint); rec.severed = true; }
     }

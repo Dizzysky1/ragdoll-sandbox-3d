@@ -9,6 +9,8 @@ import { initAudio, Audio } from './audio.js';
 import { updateSystems, Systems } from './systems.js';
 import { spawnHuman, updateRagdolls } from './ragdoll.js';
 import { gib, sever, updateGore } from './gore.js';
+import { AnatomyAPI } from './anatomy.js';
+import { updateBallistics } from './ballistics.js';
 import { spawnItem, ITEMS } from './items/index.js';
 import { initUI, updateUI, toast } from './ui.js';
 import { initTools, Tools, TOOLS } from './tools.js';
@@ -34,6 +36,7 @@ async function boot() {
   initAudio();
   Game.audio = Audio;
   Game.systems = Systems;
+  Game.anatomy = AnatomyAPI;
 
   // hooks the feature modules expect from the integrator
   Game.addDynamicLight = (color, intensity, distance, life) => addDynamicLight(color, intensity, distance, life);
@@ -111,28 +114,16 @@ function buildStartingScene() {
   } catch (e) { console.warn('human spawn failed', e); }
 }
 
-// The entity a weapon trigger should act on: whatever the grab tool is holding,
-// else the current selection.
-function triggerTarget() {
-  const g = TOOLS.find((t) => t.id === 'grab');
-  const e = (g && g.body) || Tools.selection;
-  return e && !e.removed ? e : null;
-}
-
+// Ctrl / Enter is the fire-in-place alias; the primary trigger is LMB on a held
+// weapon, owned by tools.js. Route through tools so the HUD and crosshair stay in sync.
 function setTrigger(on, alt) {
-  const e = triggerTarget();
-  if (!e) return false;
-  const w = e.userData && e.userData.weapon;
-  if (w) {
-    if (alt && w.altFire) { if (on) w.altFire(); return true; }   // gravity gun pull, etc.
-    if (w.setTrigger) w.setTrigger(on);
-    else if (on && w.fire) w.fire();
-    return true;
-  }
-  if (on) {
-    const m = e.userData && e.userData.machine;
-    if (m && m.toggle) { m.toggle(); return true; }
-  }
+  if (Tools.setWeaponTrigger && Tools.setWeaponTrigger(on, alt)) return true;
+  if (!on) return false;
+  // machines (rocket engines, fans, saws…) toggle on the same key
+  const grab = TOOLS.find((t) => t.id === 'grab');
+  const e = (grab && grab.body) || Tools.selection;
+  const m = e && !e.removed && e.userData && e.userData.machine;
+  if (m && m.toggle) { m.toggle(); return true; }
   return false;
 }
 
@@ -144,6 +135,12 @@ function onKey(e) {
   const k = e.key.toLowerCase();
   if (k === 'p') { Game.paused = !Game.paused; toast?.(Game.paused ? 'Paused' : 'Resumed'); }
   if (k === '\\') { Game.slowmo = !Game.slowmo; toast?.(Game.slowmo ? 'Slow motion' : 'Normal speed'); }
+  // F2, because every letter is already spoken for by a tool or the camera
+  if (e.key === 'F2') {
+    e.preventDefault();
+    const on = AnatomyAPI.toggleXray();
+    toast?.(on ? 'X-ray: skeleton and organs visible' : 'X-ray off');
+  }
   if ((e.key === 'Control' || e.key === 'Enter') && !triggerHeld) {
     triggerHeld = setTrigger(true, e.shiftKey);   // shift = alternate fire
     if (triggerHeld) e.preventDefault();
@@ -184,6 +181,7 @@ function loop(now) {
         try { e.onUpdate(sdt); } catch (err) { console.warn('onUpdate', e.name, err); e.onUpdate = null; }
       }
     }
+    safe(() => updateBallistics(sdt));   // sweeps bullets before anything reads their hits
     safe(() => updateSystems(sdt));
     safe(() => updateRagdolls(sdt));
     safe(() => updateGore(sdt));

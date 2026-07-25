@@ -56,7 +56,8 @@ html, body {
   pointer-events: none;
 }
 #ui-root > * { pointer-events: auto; }
-#ui-root #cursor-hint, #ui-root #toasts, #ui-root #toasts * { pointer-events: none; }
+#ui-root #cursor-hint, #ui-root #crosshair, #ui-root #crosshair *,
+#ui-root #toasts, #ui-root #toasts * { pointer-events: none; }
 
 .panel {
   background: var(--panel);
@@ -543,6 +544,22 @@ body.booted #boot { opacity: 0; pointer-events: none; }
   border-left: 2px solid var(--accent-dk);
   background: rgba(255, 159, 46, .05);
 }
+.help-note.shoot {
+  margin: 0 0 12px;
+  border-left-color: var(--accent);
+  color: var(--txt);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+.help-note.shoot b {
+  display: block;
+  margin-bottom: 3px;
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: .2em;
+  text-transform: uppercase;
+}
 @media (max-width: 760px) { .help-body { grid-template-columns: 1fr; } }
 
 /* ── toasts ───────────────────────────────────────────────────────────────── */
@@ -636,6 +653,171 @@ body.booted #boot { opacity: 0; pointer-events: none; }
   white-space: nowrap;
 }
 
+/* ── weapon HUD ───────────────────────────────────────────────────────────── */
+#weapon-hud {
+  position: fixed;
+  right: 8px;
+  bottom: 8px;
+  width: 244px;
+  max-width: calc(100vw - 16px);
+  padding: 0 0 8px;
+  display: none;
+  z-index: 22;
+}
+#weapon-hud.show { display: block; }
+#weapon-hud.loose { opacity: .78; }
+
+.wp-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 9px;
+  border-bottom: 1px solid var(--line);
+  background: linear-gradient(180deg, rgba(255, 159, 46, .09), transparent);
+}
+.wp-icon { font-size: 14px; line-height: 1; }
+.wp-name {
+  flex: 1;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: .09em;
+  text-transform: uppercase;
+  color: var(--txt-hi);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.wp-mode {
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: .16em;
+  color: var(--txt-dim);
+  border: 1px solid var(--line-2);
+  border-radius: 2px;
+  padding: 1px 5px;
+}
+.wp-mode.auto { color: var(--accent); border-color: var(--accent-dk); background: var(--accent-gl); }
+
+.wp-ammo {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  padding: 7px 10px 4px;
+  font-family: var(--mono);
+}
+.wp-cur {
+  font-size: 26px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--txt-hi);
+  font-variant-numeric: tabular-nums;
+  transition: color .12s;
+}
+.wp-slash { font-size: 15px; color: #3f454d; }
+.wp-max { font-size: 15px; color: var(--txt-dim); }
+.wp-state {
+  margin-left: auto;
+  align-self: center;
+  font-size: 9.5px;
+  letter-spacing: .18em;
+  color: var(--txt-dim);
+}
+#weapon-hud.empty .wp-cur { color: var(--danger); }
+#weapon-hud.empty .wp-state { color: var(--danger); }
+#weapon-hud.reloading .wp-cur { color: var(--warn); }
+#weapon-hud.reloading .wp-state { color: var(--warn); animation: pulse 0.8s ease-in-out infinite; }
+
+.wp-bar {
+  height: 4px;
+  margin: 2px 10px 0;
+  background: #0b0d10;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  overflow: hidden;
+}
+.wp-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--accent-dk), var(--accent));
+  transition: width .09s linear;
+}
+#weapon-hud.empty .wp-fill { background: var(--danger); }
+#weapon-hud.reloading .wp-fill { background: linear-gradient(90deg, #7a5a10, var(--warn)); }
+
+.wp-keys {
+  padding: 8px 10px 0;
+  margin-top: 6px;
+  border-top: 1px solid var(--line);
+  font-size: 10px;
+  color: var(--txt-dim);
+  line-height: 1.9;
+}
+.wp-keys kbd { font-size: 9px; padding: 1px 4px; }
+
+/* ── crosshair ────────────────────────────────────────────────────────────── */
+#crosshair {
+  --gap: 6px;
+  --hit: 0;
+  position: fixed;
+  left: 0; top: 0;
+  z-index: 21;
+  display: none;
+  pointer-events: none;
+  will-change: transform;
+}
+#crosshair.show { display: block; }
+
+.xh-dot {
+  position: absolute;
+  left: -1.5px; top: -1.5px;
+  width: 3px; height: 3px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 6px rgba(255, 159, 46, .9), 0 0 0 1px rgba(0, 0, 0, .7);
+}
+.xh-l {
+  position: absolute;
+  background: var(--accent);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, .55);
+  transition: transform .06s linear;
+}
+.xh-l.up, .xh-l.dn { left: -0.5px; width: 1px; height: 9px; }
+.xh-l.lf, .xh-l.rt { top: -0.5px; height: 1px; width: 9px; }
+.xh-l.up { top: 0; transform: translateY(calc(-9px - var(--gap))); }
+.xh-l.dn { top: 0; transform: translateY(var(--gap)); }
+.xh-l.lf { left: 0; transform: translateX(calc(-9px - var(--gap))); }
+.xh-l.rt { left: 0; transform: translateX(var(--gap)); }
+
+#crosshair.empty .xh-l, #crosshair.empty .xh-dot { background: var(--danger); }
+#crosshair.empty .xh-dot { box-shadow: 0 0 6px rgba(255, 77, 61, .9); }
+#crosshair.reloading .xh-l { background: var(--warn); opacity: .45; }
+#crosshair.reloading .xh-dot { background: var(--warn); opacity: .5; box-shadow: none; }
+
+/* hit marker — a short white X that flashes on a confirmed damage tick */
+.xh-hit { position: absolute; left: 0; top: 0; opacity: 0; }
+#crosshair.hit .xh-hit { opacity: var(--hit); }
+.xh-hit span {
+  position: absolute;
+  left: -7px; top: -0.5px;
+  width: 14px; height: 1.5px;
+  background: #fff;
+  box-shadow: 0 0 5px rgba(255, 255, 255, .85), 0 0 0 1px rgba(0, 0, 0, .5);
+}
+.xh-hit span:nth-child(1) { transform: rotate(45deg); }
+.xh-hit span:nth-child(2) { transform: rotate(-45deg); }
+
+.xh-tag {
+  position: absolute;
+  left: 0; top: 26px;
+  transform: translateX(-50%);
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: .2em;
+  color: var(--warn);
+  text-shadow: 0 1px 3px #000;
+  white-space: nowrap;
+}
+#crosshair.empty .xh-tag { color: var(--danger); }
+
 /* ── narrow screens ───────────────────────────────────────────────────────── */
 /* narrow windows: shrink the controls instead of letting them collide */
 @media (max-width: 1280px) {
@@ -650,9 +832,17 @@ body.booted #boot { opacity: 0; pointer-events: none; }
   .pal-icon { font-size: 17px; }
   #props { width: 216px; }
   #toolbar { right: 232px; }
+  #weapon-hud { width: 216px; }
 }
 @media (max-width: 760px) {
   #palette { width: 168px; }
   #toolbar { left: 184px; right: 8px; }
   #props { width: 200px; max-height: calc(100vh - 260px); }
+  /* the toolbar owns the bottom edge here — dock the gun readout under the top bar */
+  #weapon-hud {
+    left: 50%; right: auto; bottom: auto; top: 48px;
+    transform: translateX(-50%);
+    width: 210px;
+  }
+  #weapon-hud .wp-keys { display: none; }
 }
