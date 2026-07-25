@@ -83,6 +83,20 @@ export const ENVIRONMENTS = [
   { id: 'storm', name: 'Thunderstorm' },
 ];
 
+// ADDITIVE — NIGHTFALL. `ENVIRONMENTS` above is what the sandbox UI enumerates and
+// it is deliberately untouched, so play.html shows the same five buttons it always
+// did. Mission code that wants the city preset either calls
+// setEnvironment('city_night') directly or reads this list.
+export const ALL_ENVIRONMENTS = [
+  ...ENVIRONMENTS,
+  { id: 'city_night', name: 'Night City' },
+];
+
+// Default bloom, i.e. exactly what UnrealBloomPass was constructed with before
+// per-environment bloom existed. Any preset without a `bloom` block gets this,
+// so the original five are unchanged.
+const DEFAULT_BLOOM = { strength: 0.5, radius: 0.55, threshold: 0.9 };
+
 // Full definitions. `sunDir` points FROM the origin TOWARDS the light.
 const ENV_DEFS = {
   day: {
@@ -164,10 +178,43 @@ const ENV_DEFS = {
     skyVisible: true, background: null,
     lightning: true,
   },
+
+  // ── ADDITIVE: NIGHTFALL night-city preset ──────────────────────────────────
+  // Nothing above this line changed. This preset is deliberately much darker
+  // than `night`: `night` has to keep a sandbox readable with no local lights,
+  // whereas here the city's own sodium lamps, windows and neon (src/city/
+  // lighting.js) are the only reason anything is visible. Ambient/hemi are
+  // pushed down hard so unlit geometry is genuinely black enough to hide in,
+  // and the moon is a cold rim key rather than a fill.
+  city_night: {
+    exposure: 1.18,
+    sunDir: [-0.36, 0.60, 0.71], sunColor: 0x8fa8dc, sunIntensity: 0.72,
+    hemiSky: 0x25314c, hemiGround: 0x090a0e, hemiIntensity: 0.20,
+    ambient: 0x0d1120, ambientIntensity: 0.26,
+    // cold sky bounce down the street canyons
+    rimAColor: 0x42639e, rimAIntensity: 0.09, rimADir: [0.72, 0.42, -0.55],
+    // the district's own sodium glow bouncing off wet asphalt — very low, warm
+    rimBColor: 0xff9646, rimBIntensity: 0.10, rimBDir: [-0.5, 0.14, 0.75],
+    skyTop: 0x02040c, skyHorizon: 0x141d33, skyBottom: 0x010204,
+    skyExponent: 0.55, groundBlend: 0.75, sunSize: 0.0024, sunPower: 0.5, haze: 0.32,
+    fog: 0x080d1a, fogDensity: 0.0125,
+    groundColor: 0x272b33, groundRough: 0.84, groundEnv: 0.45,
+    envIntensity: 0.85, iblDesat: 0.55, iblGain: 1.08,
+    skyVisible: true, background: null,
+    lightning: false,
+    // additive-only fields — undefined on every other preset
+    stars: 1.0,
+    hideGround: true,
+    // Tight and selective: only the bulbs and neon should bloom, and the halo
+    // must stay small enough that it never lifts the shadows the player hides in.
+    bloom: { strength: 0.45, radius: 0.20, threshold: 0.90 },
+  },
 };
 
 let envName = 'day';
 let envDef = ENV_DEFS.day;
+// live bloom settings — survives composer rebuilds (setQuality)
+let bloomCfg = { ...DEFAULT_BLOOM };
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Sky shader (gradient dome + sun disc + glow). Fully procedural.
@@ -194,6 +241,60 @@ uniform float uSunPower;
 uniform float uHaze;
 uniform float uFlash;
 varying vec3  vDir;
+
+// ── additive (NIGHTFALL) ─────────────────────────────────────────────────────
+// Everything star-related is behind a #define that ONLY the city_night preset
+// switches on. A runtime "if ( uStars > 0.0 )" would have been correct too, but
+// merely having the extra code in the shader shifted one pixel of the sunset
+// preset by 1/255 (driver register allocation / FMA contraction). With the
+// preprocessor guard the original five compile a character-identical source and
+// are provably bit-identical. The material recompiles once on the switch INTO
+// city_night, which is a menu action, never mid-mission.
+#ifdef NIGHTFALL_STARS
+uniform float uStars;
+uniform float uTime;
+
+float nfHash21( vec2 p ) {
+  p = fract( p * vec2( 127.371, 311.7 ) );
+  p += dot( p, p + 47.53 );
+  return fract( p.x * p.y );
+}
+
+// Star field + a faint galactic band, sampled from the view direction.
+vec3 nfStars( vec3 d, float t ) {
+  vec2 uv = vec2( atan( d.z, d.x ) * 0.1591549431, asin( clamp( d.y, -1.0, 1.0 ) ) * 0.3183098862 );
+  vec3 acc = vec3( 0.0 );
+
+  // two octaves of point stars at different densities
+  for ( int o = 0; o < 2; o++ ) {
+    float scale = ( o == 0 ) ? 300.0 : 148.0;
+    float thresh = ( o == 0 ) ? 0.9825 : 0.9915;
+    float gain = ( o == 0 ) ? 1.0 : 2.3;
+    vec2 g = uv * scale;
+    vec2 id = floor( g );
+    vec2 f = fract( g ) - 0.5;
+    float h = nfHash21( id + float( o ) * 31.7 );
+    if ( h > thresh ) {
+      vec2 off = vec2( nfHash21( id + 5.3 ), nfHash21( id + 19.1 ) ) - 0.5;
+      float dd = length( f - off * 0.72 );
+      float s = smoothstep( 0.19, 0.0, dd );
+      float tw = 0.62 + 0.38 * sin( t * 1.7 + h * 260.0 );
+      // slight colour scatter: cool white through faint amber
+      vec3 tint = mix( vec3( 0.78, 0.86, 1.0 ), vec3( 1.0, 0.9, 0.74 ), nfHash21( id + 3.1 ) );
+      acc += tint * s * tw * gain;
+    }
+  }
+
+  // milky band across a tilted great circle
+  vec3 axis = normalize( vec3( 0.42, 0.78, -0.46 ) );
+  float band = 1.0 - abs( dot( d, axis ) );
+  band = pow( clamp( band, 0.0, 1.0 ), 26.0 );
+  acc += vec3( 0.30, 0.34, 0.46 ) * band * 0.22;
+
+  // nothing sits below the skyline
+  return acc * smoothstep( -0.03, 0.26, d.y );
+}
+#endif
 
 // NOTE: do NOT include <colorspace_pars_fragment> or <tonemapping_pars_fragment>
 // here. WebGLProgram already injects colorspace_pars into every fragment prefix,
@@ -231,6 +332,11 @@ void main() {
   col = mix( col, uHorizon, horizonHaze );
 
   col += uSunColor * ( disc * 3.2 + glow ) * uSunPower;
+
+#ifdef NIGHTFALL_STARS
+  col += nfStars( d, uTime ) * uStars;
+#endif
+
   col += vec3( uFlash );
 
   gl_FragColor = vec4( col, 1.0 );
@@ -367,10 +473,13 @@ export function initRender(canvas) {
     uSunPower: { value: 1.0 },
     uHaze: { value: 1.0 },
     uFlash: { value: 0.0 },
+    uStars: { value: 0.0 },   // additive; 0 for the original five presets
+    uTime: { value: 0.0 },
   };
 
   skyMat = new THREE.ShaderMaterial({
     name: 'SkyDome',
+    defines: {},               // NIGHTFALL_STARS is added only by city_night
     uniforms: skyU,
     vertexShader: SKY_VERT,
     fragmentShader: SKY_FRAG,
@@ -408,6 +517,8 @@ export function initRender(canvas) {
     uSunPower: { value: 1.0 },
     uHaze: { value: 1.0 },
     uFlash: { value: 0.0 },
+    uStars: { value: 0.0 },   // never stars in the IBL bake — they are not a light source
+    uTime: { value: 0.0 },
   };
   envSkyMat = new THREE.ShaderMaterial({
     name: 'SkyDomeIBL',
@@ -480,9 +591,10 @@ function shadowSizeFor(q) {
 function configureSunShadow(size) {
   if (!sun) return;
   const cam = sun.shadow.camera;
-  cam.left = -30; cam.right = 30;
-  cam.top = 30; cam.bottom = -30;
-  cam.near = 1; cam.far = 190;
+  // keyShadow defaults to exactly the values this used to hardcode (30/1/190)
+  cam.left = -keyShadow.halfExtent; cam.right = keyShadow.halfExtent;
+  cam.top = keyShadow.halfExtent; cam.bottom = -keyShadow.halfExtent;
+  cam.near = keyShadow.near; cam.far = keyShadow.far;
   cam.updateProjectionMatrix();
 
   sun.shadow.mapSize.set(size, size);
@@ -531,8 +643,12 @@ function buildComposer() {
     composer.addPass(ssaoPass);
   }
 
-  // subtle — only genuinely hot pixels (fire, muzzle flash, lasers) bloom
-  bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.5, 0.55, 0.9);
+  // subtle — only genuinely hot pixels (fire, muzzle flash, lasers) bloom.
+  // bloomCfg is DEFAULT_BLOOM (0.5 / 0.55 / 0.9) for every preset that does not
+  // declare its own, so this is the same pass it always was.
+  bloomPass = new UnrealBloomPass(
+    new THREE.Vector2(w, h), bloomCfg.strength, bloomCfg.radius, bloomCfg.threshold,
+  );
   composer.addPass(bloomPass);
 
   outputPass = new OutputPass();
@@ -603,6 +719,8 @@ export function setEnvironment(name) {
   skyU.uSunPower.value = def.sunPower;
   skyU.uHaze.value = def.haze;
   skyU.uFlash.value = 0;
+  skyU.uStars.value = def.stars ?? 0;      // additive: 0 unless the preset asks
+  setStarDefine((def.stars ?? 0) > 0);     // and the code is not even compiled in
   skyMesh.visible = def.skyVisible !== false;
 
   // IBL dome: same gradient, pulled toward neutral so shadows stay believable
@@ -619,6 +737,7 @@ export function setEnvironment(name) {
   envU.uSunPower.value = def.sunPower;
   envU.uHaze.value = def.haze;
   envU.uFlash.value = 0;
+  envU.uStars.value = 0;
 
   // background for skyless environments
   if (def.background != null) {
@@ -638,6 +757,14 @@ export function setEnvironment(name) {
   groundMat.roughness = def.groundRough;
   groundMat.envMapIntensity = def.groundEnv ?? 0.5;
   groundMat.needsUpdate = true;
+  // additive: a preset may suppress the 500u sandbox plane (the city lays its own
+  // streets). `hideGround` is undefined on the original five => no change.
+  applyGroundVisibility();
+
+  // additive: per-preset bloom. Presets without a `bloom` block get DEFAULT_BLOOM,
+  // which is byte-for-byte the values UnrealBloomPass was always constructed with.
+  bloomCfg = { ...DEFAULT_BLOOM, ...(def.bloom || {}) };
+  applyBloom();
 
   // storm state
   storm.enabled = !!def.lightning;
@@ -649,6 +776,22 @@ export function setEnvironment(name) {
 }
 
 export function getEnvironment() { return envName; }
+
+// Toggle the star block in the visible sky dome only (the IBL dome never gets
+// it — stars are not a light source). Only touches the material when the flag
+// actually changes, so this is not a per-frame recompile.
+function setStarDefine(on) {
+  if (!skyMat) return;
+  // NOTE: the define's VALUE is '' (that is how you emit a bare `#define X` in
+  // three), so this must be a key-presence test. `!!skyMat.defines.X` is always
+  // false and would leave the star code compiled in forever once city_night had
+  // been visited.
+  const has = Object.prototype.hasOwnProperty.call(skyMat.defines, 'NIGHTFALL_STARS');
+  if (has === !!on) return;
+  if (on) skyMat.defines.NIGHTFALL_STARS = '';
+  else delete skyMat.defines.NIGHTFALL_STARS;
+  skyMat.needsUpdate = true;
+}
 
 // Pull `hex` toward its own luminance by `desat` (0 = untouched, 1 = grey) and
 // scale by `gain`. Writes into `out` (a THREE.Color) in the working color space.
@@ -681,10 +824,52 @@ function regenerateEnvMap() {
 // ─────────────────────────────────────────────────────────────────────────────
 export function setGroundVisible(b) {
   groundVisible = !!b;
-  if (groundMesh) groundMesh.visible = groundVisible;
+  applyGroundVisibility();
   return groundVisible;
 }
 export function isGroundVisible() { return groundVisible; }
+
+// `envDef.hideGround` is undefined for the original five presets, so this is
+// identical to the previous `groundMesh.visible = groundVisible`.
+function applyGroundVisibility() {
+  if (!groundMesh) return;
+  groundMesh.visible = groundVisible && !envDef.hideGround;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Bloom (ADDITIVE). city/lighting.js tunes this so lamps and neon glow without
+// lifting the blacks. Passing nothing restores the current environment's preset.
+// ─────────────────────────────────────────────────────────────────────────────
+function applyBloom() {
+  if (!bloomPass) return;
+  bloomPass.strength = bloomCfg.strength;
+  bloomPass.radius = bloomCfg.radius;
+  bloomPass.threshold = bloomCfg.threshold;
+}
+
+export function setBloom(cfg) {
+  if (cfg) bloomCfg = { ...bloomCfg, ...cfg };
+  else bloomCfg = { ...DEFAULT_BLOOM, ...(envDef.bloom || {}) };
+  applyBloom();
+  return { ...bloomCfg };
+}
+
+export function getBloom() { return { ...bloomCfg }; }
+
+/** Override tone-mapping exposure (pass nothing to restore the preset's value). */
+export function setExposure(v) {
+  if (!renderer) return 1;
+  renderer.toneMappingExposure = (typeof v === 'number' && isFinite(v)) ? v : envDef.exposure;
+  return renderer.toneMappingExposure;
+}
+
+/** Retune the exponential fog without switching environment. */
+export function setFog(color, density) {
+  if (!scene || !scene.fog) return null;
+  if (color != null) scene.fog.color.set(color);
+  if (typeof density === 'number' && isFinite(density)) scene.fog.density = density;
+  return { color: scene.fog.color.getHex(), density: scene.fog.density };
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Dynamic lights — fixed pool, always in the scene so the light count (and
@@ -828,6 +1013,9 @@ export function renderFrame(dt) {
 
   // the sky dome always rides with the camera
   if (skyMesh && skyMesh.visible) skyMesh.position.copy(camera.position);
+  // additive: only read inside the `uStars > 0.0` branch, so this is inert for
+  // the original five presets.
+  if (skyU) skyU.uTime.value = elapsed;
 
   // keep the shadow frustum centred on the action (camera focus point)
   updateSunFraming();
@@ -845,18 +1033,19 @@ const _sunAnchor = new THREE.Vector3();
 function updateSunFraming() {
   if (!sun) return;
   camera.getWorldDirection(_tmpV);
-  _sunAnchor.copy(camera.position).addScaledVector(_tmpV, Math.min(24, camera.position.length() * 0.5 + 8));
+  _sunAnchor.copy(camera.position)
+    .addScaledVector(_tmpV, Math.min(keyShadow.lead, camera.position.length() * 0.5 + 8));
   _sunAnchor.y = 0;
   // snap to texel-ish increments to stop shadow crawl while panning
-  const step = 1.0;
+  const step = keyShadow.snap;
   _sunAnchor.x = Math.round(_sunAnchor.x / step) * step;
   _sunAnchor.z = Math.round(_sunAnchor.z / step) * step;
 
   const dir = skyU.uSunDir.value;
   sun.position.set(
-    _sunAnchor.x + dir.x * 85,
-    _sunAnchor.y + dir.y * 85,
-    _sunAnchor.z + dir.z * 85,
+    _sunAnchor.x + dir.x * keyShadow.distance,
+    _sunAnchor.y + dir.y * keyShadow.distance,
+    _sunAnchor.z + dir.z * keyShadow.distance,
   );
   sunTarget.position.copy(_sunAnchor);
   sunTarget.updateMatrixWorld();
@@ -897,5 +1086,34 @@ export function disposeRender() {
 }
 
 export function getRenderTargets() {
-  return { renderer, scene, camera, composer, sun, hemi, ambient, ground: groundMesh, sky: skyMesh };
+  return {
+    renderer, scene, camera, composer, sun, hemi, ambient, ground: groundMesh, sky: skyMesh,
+    // additive fields — nothing previously read this object by shape
+    rimA, rimB, bloom: bloomPass, ssao: ssaoPass, skyUniforms: skyU, envDef,
+  };
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Sun/moon shadow framing (ADDITIVE hook).
+//
+// The sandbox wants a tight 60u shadow box around the origin. A city district is
+// hundreds of metres across and the moon has to keep casting long silhouettes
+// wherever the player walks, so city/lighting.js widens the ortho box and pushes
+// the anchor further ahead of the camera. Defaults reproduce the original values
+// exactly, so calling this with no arguments is a no-op for the sandbox.
+// ─────────────────────────────────────────────────────────────────────────────
+const keyShadow = { halfExtent: 30, near: 1, far: 190, distance: 85, lead: 24, snap: 1.0 };
+
+export function setKeyLightShadow(opts = {}) {
+  Object.assign(keyShadow, opts);
+  if (!sun) return { ...keyShadow };
+  const cam = sun.shadow.camera;
+  cam.left = -keyShadow.halfExtent; cam.right = keyShadow.halfExtent;
+  cam.top = keyShadow.halfExtent; cam.bottom = -keyShadow.halfExtent;
+  cam.near = keyShadow.near; cam.far = keyShadow.far;
+  cam.updateProjectionMatrix();
+  sun.shadow.needsUpdate = true;
+  return { ...keyShadow };
+}
+
+export function getKeyLightShadow() { return { ...keyShadow }; }

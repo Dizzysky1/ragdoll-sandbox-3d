@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "verify": "node verify.mjs"
+    "verify": "cd tests && node verify.mjs && node verify-city.mjs && node verify-ai.mjs && node verify-player.mjs"
   },
   "dependencies": {
     "@dimforge/rapier3d-compat": "^0.14.0",

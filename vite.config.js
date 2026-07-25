@@ -15,6 +15,7 @@ export default defineConfig({
         // index.html = landing page, play.html = the game itself
         main: resolve(__dirname, 'index.html'),
         play: resolve(__dirname, 'play.html'),
+        mission: resolve(__dirname, 'mission.html'),
       },
     },
   },

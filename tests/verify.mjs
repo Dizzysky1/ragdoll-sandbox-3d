@@ -1,13 +1,13 @@
 // Headless end-to-end check: real physics + ragdoll + anatomy + ballistics, no renderer.
 // Run from the project root: node verify.mjs      (temporary file, delete after)
 import * as THREE from 'three';
-import { Game } from './src/game.js';
-import { initPhysics, stepPhysics, entities } from './src/physics.js';
-import { spawnHuman, updateRagdolls } from './src/ragdoll.js';
-import { AnatomyAPI } from './src/anatomy.js';
-import { updateBallistics } from './src/ballistics.js';
-import { updateGore } from './src/gore.js';
-import { spawnItem } from './src/items/index.js';
+import { Game } from '../src/game.js';
+import { initPhysics, stepPhysics, entities } from '../src/physics.js';
+import { spawnHuman, updateRagdolls } from '../src/ragdoll.js';
+import { AnatomyAPI } from '../src/anatomy.js';
+import { updateBallistics } from '../src/ballistics.js';
+import { updateGore } from '../src/gore.js';
+import { spawnItem } from '../src/items/index.js';
 
 await initPhysics();
 Game.scene = new THREE.Group();
